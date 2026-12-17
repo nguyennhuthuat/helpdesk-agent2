@@ -7,6 +7,7 @@ from openai import OpenAI
 from pydantic import ValidationError
 
 from src.schemas import SupportTriage
+from src.llm_client import get_llm
 
 load_dotenv()
 
@@ -191,8 +192,7 @@ def classify_message(
         if fake:
             raw_text = _fake_llm_reply(message, attempt, demo_retry=demo_retry)
         else:
-            resp = _get_client().chat.completions.create(
-                model=MODEL_NAME,
+            resp = get_llm().chat_completion(
                 messages=messages,
                 max_tokens=2048,
             )

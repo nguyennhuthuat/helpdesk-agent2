@@ -7,7 +7,8 @@ from typing import Callable
 from src.fake_llm import call_fake_llm
 from src.schemas import SupportTriage
 from src.tools import TOOL_SCHEMAS, TOOLS
-from src.triage import MODEL_NAME, _get_client, classify_message
+from src.llm_client import get_llm
+from src.triage import classify_message
 
 AGENT_SYSTEM_PROMPT = """
 Bạn là trợ lý chăm sóc khách hàng của shop cầu lông NNT Badminton.
@@ -95,8 +96,7 @@ def _check_triage_gate(triage: SupportTriage, log: Callable[[str], None]) -> dic
 
 def _call_real_llm(messages: list[dict]) -> dict:
     """Gọi LLM thật (Gemini / FIT Qwen) kèm danh sách TOOL_SCHEMAS."""
-    resp = _get_client().chat.completions.create(
-        model=MODEL_NAME,
+    resp = get_llm().chat_completion(
         messages=messages,
         tools=TOOL_SCHEMAS,
         max_tokens=2048,
