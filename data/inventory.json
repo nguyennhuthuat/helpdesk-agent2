@@ -1,0 +1,142 @@
+[
+  {
+    "sku": "VOT-N10",
+    "name": "NNT AeroLite 10",
+    "category": "vợt cầu lông",
+    "price_vnd": 890000,
+    "max_tension_kg": 11.0,
+    "note": "Nhẹ, dẻo, trợ lực tốt cho người mới chơi",
+    "stock": {
+      "4U-G5": 6
+    }
+  },
+  {
+    "sku": "VOT-N55",
+    "name": "NNT SwiftFlex 55",
+    "category": "vợt cầu lông",
+    "price_vnd": 1390000,
+    "max_tension_kg": 12.0,
+    "note": "Phản tạt nhanh, linh hoạt đánh đôi",
+    "stock": {
+      "4U-G5": 5,
+      "5U-G5": 3
+    }
+  },
+  {
+    "sku": "VOT-N77",
+    "name": "NNT StrikePro 77",
+    "category": "vợt cầu lông",
+    "price_vnd": 1850000,
+    "max_tension_kg": 12.5,
+    "note": "Công thủ toàn diện, thân trung bình",
+    "stock": {
+      "3U-G5": 0,
+      "4U-G5": 4
+    }
+  },
+  {
+    "sku": "VOT-N99",
+    "name": "NNT Thunder 99",
+    "category": "vợt cầu lông",
+    "price_vnd": 2690000,
+    "max_tension_kg": 13.0,
+    "note": "Thiên công, nặng đầu, thân cứng",
+    "stock": {
+      "3U-G5": 2,
+      "4U-G5": 0
+    }
+  },
+  {
+    "sku": "GIAY-S1",
+    "name": "NNT CourtGrip S1",
+    "category": "giày cầu lông",
+    "price_vnd": 1290000,
+    "note": "Form hơi ôm, chân bè nên lên 0.5-1 size",
+    "stock": {
+      "39": 3,
+      "40": 2,
+      "41": 5,
+      "42": 0,
+      "43": 1
+    }
+  },
+  {
+    "sku": "GIAY-S2",
+    "name": "NNT FeatherStep S2 (FINAL-SALE)",
+    "category": "giày cầu lông",
+    "price_vnd": 790000,
+    "final_sale": true,
+    "note": "Hàng xả kho giảm sâu, không áp dụng đổi trả",
+    "stock": {
+      "40": 2,
+      "42": 1
+    }
+  },
+  {
+    "sku": "CUOC-65",
+    "name": "Cước bền NNT Dura-65",
+    "category": "cước đan vợt",
+    "price_vnd": 110000,
+    "note": "Độ dày 0.70mm, siêu bền",
+    "stock": {
+      "Trắng": 15,
+      "Đen": 10
+    }
+  },
+  {
+    "sku": "CUOC-63",
+    "name": "Cước trợ lực NNT Snap-63",
+    "category": "cước đan vợt",
+    "price_vnd": 160000,
+    "note": "Độ dày 0.63mm, nổ cầu to, trợ lực tốt",
+    "stock": {
+      "Vàng": 12,
+      "Trắng": 8
+    }
+  },
+  {
+    "sku": "CAU-PRO",
+    "name": "Ống cầu lông vũ NNT Tour Pro (12 trái)",
+    "category": "ống cầu",
+    "price_vnd": 245000,
+    "stock": {
+      "76": 9,
+      "77": 14
+    }
+  },
+  {
+    "sku": "QC-01",
+    "name": "Quấn cán chống trượt NNT DryGrip",
+    "category": "quấn cán phụ kiện",
+    "price_vnd": 35000,
+    "note": "Thấm hút mồ hôi tốt, chống trơn",
+    "stock": {
+      "Đen": 25,
+      "Trắng": 18,
+      "Tím": 0
+    }
+  },
+  {
+    "sku": "BALO-B1",
+    "name": "Balo cầu lông NNT CourtPack B1",
+    "category": "balo túi vợt",
+    "price_vnd": 650000,
+    "note": "Có ngăn đựng vợt cách nhiệt và ngăn giày riêng",
+    "stock": {
+      "Đen-Đỏ": 4,
+      "Xanh-Navy": 2
+    }
+  },
+  {
+    "sku": "AO-T1",
+    "name": "Áo thi đấu NNT AeroDry T1",
+    "category": "áo quần trang phục",
+    "price_vnd": 290000,
+    "note": "Vải thoáng khí khô nhanh",
+    "stock": {
+      "M": 7,
+      "L": 5,
+      "XL": 0
+    }
+  }
+]

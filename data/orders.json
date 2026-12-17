@@ -1,0 +1,181 @@
+{
+  "NNT1011": {
+    "customer_name": "Đỗ Quang Khải",
+    "phone": "0900001011",
+    "status": "da_giao",
+    "items": ["VOT-N77 (4U-G5)", "CUOC-65 (Trắng, căng 10.5kg)"],
+    "total_vnd": 1960000,
+    "custom_strung": true,
+    "delivered_at": "2026-08-15"
+  },
+  "NNT1012": {
+    "customer_name": "Võ Thảo Vy",
+    "phone": "0900001012",
+    "status": "da_giao",
+    "items": ["VOT-N10 (4U-G5)"],
+    "total_vnd": 890000,
+    "custom_strung": false,
+    "delivered_at": "2026-11-20"
+  },
+  "NNT1013": {
+    "customer_name": "Huỳnh Tuấn Kiệt",
+    "phone": "0900001013",
+    "status": "da_huy",
+    "items": ["GIAY-S1 (Size 42)"],
+    "total_vnd": 1290000,
+    "cancel_reason": "Hết size 42, khách yêu cầu hủy đơn"
+  },
+  "NNT1014": {
+    "customer_name": "Bùi Ngọc Hân",
+    "phone": "0900001014",
+    "status": "da_giao",
+    "items": ["CAU-PRO (Tốc độ 77)", "QC-01 (Đen)"],
+    "total_vnd": 280000,
+    "custom_strung": false,
+    "delivered_at": "2026-12-01"
+  },
+  "NNT1015": {
+    "customer_name": "Nguyễn Minh An",
+    "phone": "0901234567",
+    "status": "da_giao",
+    "items": ["GIAY-S1 (Size 41)", "QC-01 (Trắng)"],
+    "total_vnd": 1325000,
+    "custom_strung": false,
+    "delivered_at": "2026-11-05"
+  },
+  "NNT1016": {
+    "customer_name": "Phan Đức Trọng",
+    "phone": "0900001016",
+    "status": "da_giao",
+    "items": ["VOT-N99 (3U-G5)", "CUOC-63 (Trắng, căng 12kg)"],
+    "total_vnd": 2850000,
+    "custom_strung": true,
+    "delivered_at": "2026-12-02"
+  },
+  "NNT1017": {
+    "customer_name": "Lý Thanh Trúc",
+    "phone": "0900001017",
+    "status": "da_giao",
+    "items": ["BALO-B1 (Xanh-Navy)", "AO-T1 (Size M)"],
+    "total_vnd": 940000,
+    "custom_strung": false,
+    "delivered_at": "2026-12-09"
+  },
+  "NNT1018": {
+    "customer_name": "Ngô Hoàng Nam",
+    "phone": "0900001018",
+    "status": "da_giao",
+    "items": ["VOT-N55 (4U-G5)", "CUOC-65 (Đen, căng 11kg)"],
+    "total_vnd": 1500000,
+    "custom_strung": true,
+    "delivered_at": "2026-12-10"
+  },
+  "NNT1019": {
+    "customer_name": "Đặng Minh Thư",
+    "phone": "0900001019",
+    "status": "da_giao",
+    "items": ["GIAY-S1 (Size 39)", "AO-T1 (Size M)"],
+    "total_vnd": 1580000,
+    "custom_strung": false,
+    "delivered_at": "2026-12-10"
+  },
+  "NNT1020": {
+    "customer_name": "Trương Gia Bảo",
+    "phone": "0900001020",
+    "status": "dang_giao",
+    "items": ["VOT-N55 (5U-G5)", "QC-01 (Đen)"],
+    "total_vnd": 1425000,
+    "custom_strung": false,
+    "eta": "2026-12-15"
+  },
+  "NNT1021": {
+    "customer_name": "Tô Khánh Linh",
+    "phone": "0900001021",
+    "status": "cho_xac_nhan",
+    "items": ["AO-T1 (Size L)", "CAU-PRO (Tốc độ 76)"],
+    "total_vnd": 535000,
+    "custom_strung": false,
+    "eta": "2026-12-17"
+  },
+  "NNT1022": {
+    "customer_name": "Mai Văn Phú",
+    "phone": "0900001022",
+    "status": "dang_dan_vot",
+    "items": ["VOT-N99 (3U-G5)", "CUOC-63 (Vàng, căng 11.5kg)"],
+    "total_vnd": 2850000,
+    "custom_strung": true,
+    "eta": "2026-12-16"
+  },
+  "NNT1023": {
+    "customer_name": "Châu Mỹ Duyên",
+    "phone": "0900001023",
+    "status": "da_giao",
+    "items": ["BALO-B1 (Đen-Đỏ)"],
+    "total_vnd": 650000,
+    "custom_strung": false,
+    "delivered_at": "2026-12-12"
+  },
+  "NNT1024": {
+    "customer_name": "Nguyễn Minh An",
+    "phone": "0901234567",
+    "status": "dang_dan_vot",
+    "items": ["VOT-N77 (4U-G5)", "CUOC-63 (Vàng, căng 10.5kg)"],
+    "total_vnd": 2010000,
+    "custom_strung": true,
+    "eta": "2026-12-15"
+  },
+  "NNT1025": {
+    "customer_name": "Trần Bảo Châu",
+    "phone": "0900001025",
+    "status": "da_giao",
+    "items": ["GIAY-S1 (Size 41)"],
+    "total_vnd": 1290000,
+    "custom_strung": false,
+    "delivered_at": "2026-12-11"
+  },
+  "NNT1026": {
+    "customer_name": "Lê Quốc Huy",
+    "phone": "0900001026",
+    "status": "dang_giao",
+    "items": ["VOT-N10 (4U-G5, căng 10kg)", "CAU-PRO (Tốc độ 77)"],
+    "total_vnd": 1135000,
+    "custom_strung": true,
+    "eta": "2026-12-14"
+  },
+  "NNT1027": {
+    "customer_name": "Phạm Gia Linh",
+    "phone": "0900001027",
+    "status": "da_giao",
+    "items": ["GIAY-S2 (Size 40, FINAL-SALE)"],
+    "total_vnd": 790000,
+    "final_sale": true,
+    "delivered_at": "2026-12-12"
+  },
+  "NNT1028": {
+    "customer_name": "Dương Thành Đạt",
+    "phone": "0900001028",
+    "status": "cho_xac_nhan",
+    "items": ["VOT-N77 (4U-G5)", "BALO-B1 (Đen-Đỏ)", "QC-01 (Đen)"],
+    "total_vnd": 2535000,
+    "custom_strung": false,
+    "eta": "2026-12-17"
+  },
+  "NNT1029": {
+    "customer_name": "Lâm Hải Yến",
+    "phone": "0900001029",
+    "status": "dang_giao",
+    "items": ["GIAY-S1 (Size 40)", "AO-T1 (Size M)", "CAU-PRO (Tốc độ 77)"],
+    "total_vnd": 1825000,
+    "custom_strung": false,
+    "eta": "2026-12-15"
+  },
+  "NNT1030": {
+    "customer_name": "Tạ Nhật Minh",
+    "phone": "0900001030",
+    "status": "dang_dan_vot",
+    "items": ["VOT-N55 (4U-G5)", "CUOC-65 (Trắng, căng 10.5kg)", "QC-01 (Trắng)"],
+    "total_vnd": 1535000,
+    "custom_strung": true,
+    "eta": "2026-12-16"
+  }
+}
