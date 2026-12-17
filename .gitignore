@@ -1,0 +1,19 @@
+# Biến môi trường & khóa bí mật (TUYỆT ĐỐI không commit)
+.env
+.env.*
+!.env.example
+
+# Môi trường Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Dữ liệu runtime, log & vector store sinh ra lúc chạy
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/memory/*.json
+logs/*.jsonl
+.chroma/
