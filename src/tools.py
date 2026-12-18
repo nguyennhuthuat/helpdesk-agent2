@@ -10,6 +10,7 @@ def _load_json(filename: str):
     with open(DATA_DIR / filename, encoding="utf-8") as f:
         return json.load(f)
 
+
 def get_order_status(order_id: str) -> dict:
     """Tool đọc 1: Tra trạng thái 1 đơn hàng của shop NNT theo mã đơn (VD: NNT1024)."""
     code = (order_id or "").strip().upper()
@@ -30,6 +31,32 @@ def get_order_status(order_id: str) -> dict:
 
     return {"ok": True, "order_id": code, **orders[code]}
 
+
+def lookup_orders_by_phone(phone: str) -> dict:
+    """Tool đọc 3: Tra các đơn hàng của khách theo số điện thoại."""
+    number = (phone or "").strip().replace(" ", "")
+    if not re.fullmatch(r"0\d{9}", number):
+        return {
+            "ok": False,
+            "error": "invalid_phone",
+            "hint": "SĐT phải có đúng 10 chữ số và bắt đầu bằng 0, ví dụ 0901234567.",
+        }
+
+    orders = _load_json("orders.json")
+    found = [
+        {"order_id": oid, "status": o["status"], "items": o["items"]}
+        for oid, o in orders.items()
+        if o["phone"] == number
+    ]
+    if not found:
+        return {
+            "ok": False,
+            "error": "phone_not_found",
+            "hint": f"Không có đơn nào với SĐT {number}. Hãy hỏi khách mã đơn NNTxxxx.",
+        }
+    return {"ok": True, "phone": number, "orders": found}
+
+
 def check_inventory(query: str, variant: str | None = None) -> dict:
     """Tool đọc 2: Tra tồn kho & giá sản phẩm theo tên/mã SP và biến thể (3U/4U, size, màu)."""
     q = (query or "").strip().lower()
@@ -45,7 +72,10 @@ def check_inventory(query: str, variant: str | None = None) -> dict:
     matches = [
         item
         for item in items
-        if all(tok in f"{item['sku']} {item['name']} {item['category']}".lower() for tok in tokens)
+        if all(
+            tok in f"{item['sku']} {item['name']} {item['category']}".lower()
+            for tok in tokens
+        )
     ]
 
     if not matches:
@@ -73,7 +103,9 @@ def check_inventory(query: str, variant: str | None = None) -> dict:
 
     if variant:
         # Cho phép khách hỏi "4U" khớp "4U-G5" hoặc "size 41" khớp "41"
-        v_clean = re.sub(r"^(?:size|bản|ban)\s*", "", variant.strip(), flags=re.IGNORECASE).lower()
+        v_clean = re.sub(
+            r"^(?:size|bản|ban)\s*", "", variant.strip(), flags=re.IGNORECASE
+        ).lower()
         matched_key = next((k for k in stock if k.lower() == v_clean), None)
         if matched_key is None and v_clean:
             matched_key = next((k for k in stock if v_clean in k.lower()), None)
