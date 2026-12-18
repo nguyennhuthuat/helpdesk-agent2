@@ -53,7 +53,7 @@ def lookup_orders_by_phone(phone: str) -> dict:
         return {
             "ok": False,
             "error": "invalid_phone",
-            "hint": "SĐT phải có đúng 10 chữ số và bắt đầu bằng 0, ví dụ 0901234567.",
+            "hint": "SĐT phải có đúng 10 chữ số và bắt đầu bằng 0, ví dụ 0900001015.",
         }
 
     orders = _load_json("orders.json")
@@ -275,7 +275,7 @@ TOOL_SCHEMAS = [
                 "Tìm tất cả đơn hàng của khách shop NNT theo số điện thoại. "
                 "Dùng khi khách không nhớ mã đơn. "
                 "Nếu đã có mã đơn NNTxxxx thì dùng get_order_status; hỏi tồn kho thì dùng check_inventory. "
-                'Ví dụ: phone="0901234567". '
+                'Ví dụ: phone="0900001015". '
                 "Trả về danh sách đơn (mã đơn, trạng thái, sản phẩm). Chỉ đọc, không ghi dữ liệu."
             ),
             "parameters": {
@@ -283,7 +283,7 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "phone": {
                         "type": "string",
-                        "description": "SĐT khách, 10 chữ số bắt đầu bằng 0, ví dụ 0901234567.",
+                        "description": "SĐT khách, 10 chữ số bắt đầu bằng 0, ví dụ 0900001015.",
                     }
                 },
                 "required": ["phone"],
@@ -298,7 +298,7 @@ TOOL_SCHEMAS = [
                 "Tạo phiếu hỗ trợ (ticket) để nhân viên shop NNT theo dõi vấn đề của khách: bảo hành, "
                 "khiếu nại, đổi size, giao hàng. Dùng khi vấn đề cần người thật xử lý. "
                 "KHÔNG hoàn tiền, KHÔNG đổi trả, KHÔNG hủy đơn. "
-                'Ví dụ: customer_phone="0901234567", issue_type="warranty", order_id="NNT1024". '
+                'Ví dụ: customer_phone="0900001015", issue_type="warranty", order_id="NNT1024". '
                 "Trả về ticket_id; nếu khách đã có phiếu đang mở cho cùng vấn đề thì báo lỗi duplicate_ticket. "
                 "Có ghi dữ liệu."
             ),
@@ -354,18 +354,18 @@ if __name__ == "__main__":
         ("Tra đơn không tồn tại", lambda: get_order_status("NNT9999")),
         ("Tra vợt StrikePro 77 bản 4U", lambda: check_inventory("StrikePro 77", "4U")),
         ("Tra giày S1 size 45 (không có)", lambda: check_inventory("giày S1", "45")),
-        ("Tra đơn theo SĐT (2 đơn)", lambda: lookup_orders_by_phone("0901234567")),
+        ("Tra đơn theo SĐT (2 đơn)", lambda: lookup_orders_by_phone("0900001015")),
         ("Tra SĐT sai định dạng", lambda: lookup_orders_by_phone("12345")),
         (
             "Tạo ticket bảo hành",
             lambda: create_support_ticket(
-                "0901234567", "warranty", "Khung vợt bị nứt sau 2 tuần", "NNT1024"
+                "0900001015", "warranty", "Khung vợt bị nứt sau 2 tuần", "NNT1024"
             ),
         ),
         (
             "Tạo ticket sai issue_type",
             lambda: create_support_ticket(
-                "0901234567", "abc", "Khung vợt bị nứt sau 2 tuần"
+                "0900001015", "abc", "Khung vợt bị nứt sau 2 tuần"
             ),
         ),
     ]
