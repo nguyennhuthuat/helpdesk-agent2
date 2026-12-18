@@ -19,7 +19,7 @@ PRODUCT_PATTERNS = [
     ("SwiftFlex 55", r"swiftflex\s*55|vot-n55"),
     ("Thunder 99", r"thunder\s*99|vot-n99"),
     ("CourtGrip S1", r"courtgrip\s*s1|giày\s*s1|giay\s*s1|giay-s1"),
-    ("FeatherStep S2", r"featherstep\s*s2|giày\s*s2|giay-s2"),
+    ("FeatherStep S2", r"featherstep\s*s2|giày\s*s2|giay\s*s2|giay-s2"),
     ("Snap-63", r"snap-?63|cuoc-63"),
     ("Dura-65", r"dura-?65|cuoc-65"),
     ("Tour Pro", r"tour\s*pro|cau-pro"),
@@ -48,7 +48,7 @@ def _propose_tool_calls(user_message: str) -> list[dict]:
 
         window = lower[match.end() : match.end() + 25]
         args: dict[str, str] = {"query": prod_name}
-        if m_u := re.search(r"\b([34]u(?:-g5)?)\b", window):
+        if m_u := re.search(r"\b([345]u(?:-g5)?)\b", window):
             args["variant"] = m_u.group(1).upper()
         elif m_size := re.search(r"size\s*(\d{2})\b", window):
             args["variant"] = m_size.group(1)
@@ -67,11 +67,12 @@ def _summarize_tool_results(tool_results: list[dict]) -> str:
             lines.append(f"- Không tra cứu được ({res.get('error')}): {res.get('hint')}")
         elif "order_id" in res:
             st = STATUS_VI.get(res["status"], res["status"])
-            extra = (
-                f"dự kiến giao {res['eta']}"
-                if "eta" in res
-                else f"đã giao ngày {res.get('delivered_at', 'N/A')}"
-            )
+            if res["status"] == "da_huy":
+                extra = f"lý do hủy: {res.get('cancel_reason', 'N/A')}"
+            elif "eta" in res:
+                extra = f"dự kiến giao {res['eta']}"
+            else:
+                extra = f"đã giao ngày {res.get('delivered_at', 'N/A')}"
             lines.append(
                 f"- Đơn {res['order_id']} ({res['customer_name']}): trạng thái '{st}', "
                 f"sản phẩm {', '.join(res['items'])}, tổng {res['total_vnd']:,}đ ({extra})."
