@@ -80,6 +80,7 @@ def create_support_ticket(
 ) -> dict:
     """Tool ghi 1: Tạo phiếu hỗ trợ cho nhân viên theo dõi. KHÔNG hoàn tiền, KHÔNG đổi trả."""
     phone = (customer_phone or "").strip().replace(" ", "")
+    order_id = (order_id or "").strip() or None
     if not re.fullmatch(r"0\d{9}", phone):
         return _err("invalid_phone", "SĐT phải có 10 chữ số, bắt đầu bằng 0.")
     if issue_type not in ISSUE_TYPES:
@@ -97,7 +98,7 @@ def create_support_ticket(
     if order_id:
         check = get_order_status(order_id)
         if not check["ok"]:
-            return _err("invalid_order_id", check["hint"])
+            return _err(check["error"], check["hint"])
         order_id = check["order_id"]
 
     tickets = (
@@ -348,6 +349,9 @@ TOOL_RISK_LEVELS = {
 
 
 if __name__ == "__main__":
+    # Test ghi vào file tạm để không làm bẩn data/tickets.json
+    TICKETS_FILE = DATA_DIR / "tickets_test.json"
+    TICKETS_FILE.unlink(missing_ok=True)
     tests = [
         ("Tra đơn có thật", lambda: get_order_status("NNT1024")),
         ("Tra đơn sai định dạng", lambda: get_order_status("1024")),
@@ -372,3 +376,4 @@ if __name__ == "__main__":
     for title, fn in tests:
         print(f"=== {title} ===")
         print(json.dumps(fn(), ensure_ascii=False, indent=2))
+    TICKETS_FILE.unlink(missing_ok=True)
