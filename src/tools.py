@@ -131,6 +131,7 @@ def check_inventory(query: str, variant: str | None = None) -> dict:
 TOOLS = {
     "get_order_status": get_order_status,
     "check_inventory": check_inventory,
+    "lookup_orders_by_phone": lookup_orders_by_phone,
 }
 
 TOOL_SCHEMAS = [
@@ -175,6 +176,26 @@ TOOL_SCHEMAS = [
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_orders_by_phone",
+            "description": (
+                "Tìm tất cả đơn hàng của khách shop NNT theo số điện thoại, "
+                "dùng khi khách không nhớ mã đơn. Không dùng để tra tồn kho. Chỉ đọc."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "phone": {
+                        "type": "string",
+                        "description": "SĐT khách, 10 chữ số bắt đầu bằng 0, ví dụ 0901234567.",
+                    }
+                },
+                "required": ["phone"],
             },
         },
     },
