@@ -36,7 +36,7 @@
   },
   "NNT1015": {
     "customer_name": "Nguyễn Minh An",
-    "phone": "0901234567",
+    "phone": "0900001015",
     "status": "da_giao",
     "items": ["GIAY-S1 (Size 41)", "QC-01 (Trắng)"],
     "total_vnd": 1325000,
@@ -117,7 +117,7 @@
   },
   "NNT1024": {
     "customer_name": "Nguyễn Minh An",
-    "phone": "0901234567",
+    "phone": "0900001015",
     "status": "dang_dan_vot",
     "items": ["VOT-N77 (4U-G5)", "CUOC-63 (Vàng, căng 10.5kg)"],
     "total_vnd": 2010000,
