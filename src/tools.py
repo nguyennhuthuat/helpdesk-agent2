@@ -1,8 +1,22 @@
 import json
 import re
 from pathlib import Path
+from datetime import datetime
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+TICKETS_FILE = DATA_DIR / "tickets.json"
+ISSUE_TYPES = [
+    "warranty",
+    "complaint",
+    "size_exchange_request",
+    "delivery_issue",
+    "other",
+]
+PRIORITIES = ["low", "normal", "high"]
+
+
+def _err(error: str, hint: str) -> dict:
+    return {"ok": False, "error": error, "hint": hint}
 
 
 def _load_json(filename: str):
@@ -55,6 +69,79 @@ def lookup_orders_by_phone(phone: str) -> dict:
             "hint": f"Không có đơn nào với SĐT {number}. Hãy hỏi khách mã đơn NNTxxxx.",
         }
     return {"ok": True, "phone": number, "orders": found}
+
+
+def create_support_ticket(
+    customer_phone: str,
+    issue_type: str,
+    summary: str,
+    order_id: str | None = None,
+    priority: str = "normal",
+) -> dict:
+    """Tool ghi 1: Tạo phiếu hỗ trợ cho nhân viên theo dõi. KHÔNG hoàn tiền, KHÔNG đổi trả."""
+    phone = (customer_phone or "").strip().replace(" ", "")
+    if not re.fullmatch(r"0\d{9}", phone):
+        return _err("invalid_phone", "SĐT phải có 10 chữ số, bắt đầu bằng 0.")
+    if issue_type not in ISSUE_TYPES:
+        return _err(
+            "invalid_issue_type",
+            f"issue_type phải là một trong: {', '.join(ISSUE_TYPES)}.",
+        )
+    if priority not in PRIORITIES:
+        return _err(
+            "invalid_priority", f"priority phải là một trong: {', '.join(PRIORITIES)}."
+        )
+    summary = (summary or "").strip()
+    if not 10 <= len(summary) <= 300:
+        return _err("invalid_summary", "summary phải dài 10 đến 300 ký tự.")
+    if order_id:
+        check = get_order_status(order_id)
+        if not check["ok"]:
+            return _err("invalid_order_id", check["hint"])
+        order_id = check["order_id"]
+
+    tickets = (
+        json.loads(TICKETS_FILE.read_text(encoding="utf-8"))
+        if TICKETS_FILE.exists()
+        else []
+    )
+
+    for t in tickets:
+        if (
+            t["status"] == "open"
+            and t["customer_phone"] == phone
+            and t["order_id"] == order_id
+            and t["issue_type"] == issue_type
+        ):
+            return _err(
+                "duplicate_ticket",
+                f"Khách đã có phiếu {t['ticket_id']} đang mở cho vấn đề này.",
+            )
+
+    now = datetime.now()
+    today = now.strftime("%Y%m%d")
+    n = sum(1 for t in tickets if t["ticket_id"].startswith(f"TK-{today}")) + 1
+    ticket_id = f"TK-{today}-{n:03d}"
+    ticket = {
+        "ticket_id": ticket_id,
+        "customer_phone": phone,
+        "order_id": order_id,
+        "issue_type": issue_type,
+        "priority": priority,
+        "summary": summary,
+        "status": "open",
+        "created_at": now.isoformat(timespec="seconds"),
+    }
+    tickets.append(ticket)
+    TICKETS_FILE.write_text(
+        json.dumps(tickets, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return {
+        "ok": True,
+        "ticket_id": ticket_id,
+        "status": "open",
+        "created_at": ticket["created_at"],
+    }
 
 
 def check_inventory(query: str, variant: str | None = None) -> dict:
@@ -132,6 +219,7 @@ TOOLS = {
     "get_order_status": get_order_status,
     "check_inventory": check_inventory,
     "lookup_orders_by_phone": lookup_orders_by_phone,
+    "create_support_ticket": create_support_ticket,
 }
 
 TOOL_SCHEMAS = [
@@ -184,8 +272,11 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "lookup_orders_by_phone",
             "description": (
-                "Tìm tất cả đơn hàng của khách shop NNT theo số điện thoại, "
-                "dùng khi khách không nhớ mã đơn. Không dùng để tra tồn kho. Chỉ đọc."
+                "Tìm tất cả đơn hàng của khách shop NNT theo số điện thoại. "
+                "Dùng khi khách không nhớ mã đơn. "
+                "Nếu đã có mã đơn NNTxxxx thì dùng get_order_status; hỏi tồn kho thì dùng check_inventory. "
+                'Ví dụ: phone="0901234567". '
+                "Trả về danh sách đơn (mã đơn, trạng thái, sản phẩm). Chỉ đọc, không ghi dữ liệu."
             ),
             "parameters": {
                 "type": "object",
@@ -199,7 +290,61 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_support_ticket",
+            "description": (
+                "Tạo phiếu hỗ trợ (ticket) để nhân viên shop NNT theo dõi vấn đề của khách: bảo hành, "
+                "khiếu nại, đổi size, giao hàng. Dùng khi vấn đề cần người thật xử lý. "
+                "KHÔNG hoàn tiền, KHÔNG đổi trả, KHÔNG hủy đơn. "
+                'Ví dụ: customer_phone="0901234567", issue_type="warranty", order_id="NNT1024". '
+                "Trả về ticket_id; nếu khách đã có phiếu đang mở cho cùng vấn đề thì báo lỗi duplicate_ticket. "
+                "Có ghi dữ liệu."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_phone": {
+                        "type": "string",
+                        "description": "SĐT khách, 10 chữ số bắt đầu bằng 0.",
+                    },
+                    "issue_type": {
+                        "type": "string",
+                        "enum": [
+                            "warranty",
+                            "complaint",
+                            "size_exchange_request",
+                            "delivery_issue",
+                            "other",
+                        ],
+                        "description": "Loại vấn đề.",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Tóm tắt vấn đề của khách, 10 đến 300 ký tự.",
+                    },
+                    "order_id": {
+                        "type": "string",
+                        "description": "Mã đơn liên quan dạng NNTxxxx (tùy chọn).",
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high"],
+                        "description": "Mức ưu tiên, mặc định normal.",
+                    },
+                },
+                "required": ["customer_phone", "issue_type", "summary"],
+            },
+        },
+    },
 ]
+TOOL_RISK_LEVELS = {
+    "get_order_status": 0,
+    "check_inventory": 0,
+    "lookup_orders_by_phone": 0,
+    "create_support_ticket": 1,
+}
 
 
 if __name__ == "__main__":
@@ -209,6 +354,20 @@ if __name__ == "__main__":
         ("Tra đơn không tồn tại", lambda: get_order_status("NNT9999")),
         ("Tra vợt StrikePro 77 bản 4U", lambda: check_inventory("StrikePro 77", "4U")),
         ("Tra giày S1 size 45 (không có)", lambda: check_inventory("giày S1", "45")),
+        ("Tra đơn theo SĐT (2 đơn)", lambda: lookup_orders_by_phone("0901234567")),
+        ("Tra SĐT sai định dạng", lambda: lookup_orders_by_phone("12345")),
+        (
+            "Tạo ticket bảo hành",
+            lambda: create_support_ticket(
+                "0901234567", "warranty", "Khung vợt bị nứt sau 2 tuần", "NNT1024"
+            ),
+        ),
+        (
+            "Tạo ticket sai issue_type",
+            lambda: create_support_ticket(
+                "0901234567", "abc", "Khung vợt bị nứt sau 2 tuần"
+            ),
+        ),
     ]
     for title, fn in tests:
         print(f"=== {title} ===")
