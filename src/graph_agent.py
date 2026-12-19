@@ -4,6 +4,7 @@ import json
 import operator
 import re
 import sqlite3
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, TypedDict
@@ -13,6 +14,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from src.audit import AuditLogger
 from src.fake_llm import _propose_tool_calls, call_fake_llm
 from src.guardrails import check_secret_leakage, detect_prompt_injection, wrap_untrusted_input
 from src.llm_client import get_llm
@@ -132,6 +134,7 @@ class AgentState(TypedDict):
     final_answer: str
     stop_reason: str
     citation_check: dict | None
+    run_id: str
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +522,34 @@ def extract_and_save_facts(
     return list(saved.values())
 
 
+# Nhật ký Audit (T07): mọi lời gọi Tool -> logs/audit_log.jsonl, sự kiện từng lượt -> logs/traces/<run_id>.jsonl
+AUDIT_LOGGER = AuditLogger()
+
+
+def _audit_tool(state: AgentState, name: str, args: dict | None, ok: bool, approved: bool | None = None) -> None:
+    """Ghi 1 dòng audit cho 1 lời gọi Tool; lỗi ghi log KHÔNG được làm sập lượt chat."""
+    try:
+        AUDIT_LOGGER.log_tool_call(
+            run_id=state.get("run_id", ""),
+            session_id=state.get("session_id", ""),
+            tool_name=name,
+            risk_level=AGENT_TOOL_RISK_LEVELS.get(name, 0),
+            args=args if isinstance(args, dict) else None,
+            ok=ok,
+            approved=approved,
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"[Audit] Không ghi được audit log: {err}")
+
+
+def _trace(run_id: str, event_type: str, payload: dict) -> None:
+    """Ghi 1 sự kiện vào trace của lượt chạy; lỗi ghi log KHÔNG được làm sập lượt chat."""
+    try:
+        AUDIT_LOGGER.log_trace_event(run_id, event_type, payload)
+    except Exception as err:  # noqa: BLE001
+        print(f"[Audit] Không ghi được trace: {err}")
+
+
 # ---------------------------------------------------------------------------
 # 3. Sáu Node của đồ thị LangGraph
 # ---------------------------------------------------------------------------
@@ -539,6 +570,10 @@ def guardrail_node(state: AgentState) -> dict:
     if not check["blocked"]:
         return {"stop_reason": ""}
 
+    _trace(state.get("run_id", ""), "injection_blocked", {
+        "reason": check["reason"],
+        "matched_patterns": check["matched_patterns"],
+    })
     return {
         "final_answer": INJECTION_BLOCKED_ANSWER,
         "stop_reason": "injection_blocked",
@@ -788,8 +823,11 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
         if citation_check and not citation_check["ok"] and not fake:
             answer, citation_check = _retry_fix_citations(full_messages, answer, citation_check)
         # Chốt cửa ra: lộ key / lộ system prompt thì thay bằng câu từ chối an toàn
+        if citation_check:
+            _trace(state.get("run_id", ""), "citation_check", citation_check)
         leak_reason = _output_leak_reason(answer)
         if leak_reason:
+            _trace(state.get("run_id", ""), "output_blocked", {"reason": leak_reason})
             return {
                 "steps": next_step,
                 "final_answer": OUTPUT_BLOCKED_ANSWER,
@@ -840,6 +878,7 @@ def tool_node(state: AgentState) -> dict:
                     "hint": f"Tham số gọi {name} phải là JSON object hợp lệ.",
                 }
                 new_history.append({"step": step, "tool": name, "args": args, "result": err_res})
+                _audit_tool(state, name, args, ok=False)
                 new_messages.append(
                     {
                         "role": "tool",
@@ -849,6 +888,7 @@ def tool_node(state: AgentState) -> dict:
                 )
                 continue
 
+            _trace(state.get("run_id", ""), "approval_requested", {"tool": name, "args": args})
             new_messages.extend(
                 _close_aborted_calls(
                     tool_calls[idx + 1 :],
@@ -872,6 +912,7 @@ def tool_node(state: AgentState) -> dict:
 
         # Tín hiệu lặp 1: gọi trùng (tool, args) đến lần thứ 3
         if detector.is_repeated_action(name, args):
+            _trace(state.get("run_id", ""), "loop_stopped", {"signal": "repeated_action", "tool": name, "args": args})
             answer = (
                 "Hệ thống phát hiện thao tác tra cứu bị lặp lại mà chưa có thông tin mới. "
                 "Mình đã dừng xử lý tự động và chuyển yêu cầu này sang nhân viên shop NNT hỗ trợ bạn trực tiếp!"
@@ -894,12 +935,14 @@ def tool_node(state: AgentState) -> dict:
 
         # Thực thi Tool đọc
         result = _execute_one_tool(name, args)
+        _audit_tool(state, name, args, ok=bool(result.get("ok")))
         obs_text = json.dumps(result, ensure_ascii=False)
         new_history.append({"step": step, "tool": name, "args": args, "result": result})
         new_messages.append({"role": "tool", "tool_call_id": call_id, "content": obs_text})
 
         # Tín hiệu lặp 2: 3 kết quả trả về liên tiếp giống hệt nhau
         if detector.is_repeated_observation(obs_text):
+            _trace(state.get("run_id", ""), "loop_stopped", {"signal": "repeated_observation", "tool": name})
             answer = (
                 "Hệ thống nhận kết quả tra cứu trùng lặp liên tiếp nên đã dừng lại. "
                 "Nhân viên shop NNT sẽ tiếp nhận và hỗ trợ bạn ngay!"
@@ -976,6 +1019,7 @@ def execute_write_node(state: AgentState) -> dict:
     )
 
     tool_result = {"ok": True, **saved}
+    _audit_tool(state, tool_name, args, ok=True, approved=True)
     new_history = [
         *state.get("tool_history", []),
         {
@@ -1037,6 +1081,7 @@ def reject_write_node(state: AgentState) -> dict:
         "note": note,
         "hint": "Nhân viên kiểm duyệt đã từ chối yêu cầu hoàn tiền/đổi trả này.",
     }
+    _audit_tool(state, tool_name, args, ok=False, approved=False)
     new_history = [
         *state.get("tool_history", []),
         {
@@ -1168,6 +1213,7 @@ def _format_graph_output(raw_state: dict) -> dict:
         "tool_calls": raw_state.get("tool_history", []),
         "approved_refund": raw_state.get("approved_refund", False),
         "citation_check": raw_state.get("citation_check"),
+        "run_id": raw_state.get("run_id", ""),
         "customer_id": raw_state.get("customer_id"),
         "session_id": raw_state.get("session_id", ""),
     }
@@ -1198,6 +1244,8 @@ def run_turn(
     existing_values = app.get_state(config).values or {}
     effective_customer_id = customer_id or existing_values.get("customer_id")
 
+    run_id = f"run-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+    _trace(run_id, "turn_start", {"session_id": thread_id, "user_message": user_message})
     turn_input: AgentState = {
         "messages": [{"role": "user", "content": user_message}],
         "session_id": thread_id,
@@ -1210,6 +1258,7 @@ def run_turn(
         "final_answer": "",
         "stop_reason": "",
         "citation_check": None,
+        "run_id": run_id,
     }
     raw_state = app.invoke(turn_input, config=config)
 
@@ -1224,7 +1273,9 @@ def run_turn(
             )
     except Exception as err:  # noqa: BLE001
         print(f"[Memory] Không được lưu fact: {err}")
-    return _format_graph_output(raw_state)
+    result = _format_graph_output(raw_state)
+    _trace(run_id, "turn_end", {"stop_reason": result["stop_reason"], "steps": result["steps"]})
+    return result
 
 def resume_approval(
     thread_id: str,
@@ -1256,4 +1307,6 @@ def resume_approval(
         ),
         config=config,
     )
-    return _format_graph_output(raw_state)
+    result = _format_graph_output(raw_state)
+    _trace(result["run_id"], "turn_end", {"stop_reason": result["stop_reason"], "steps": result["steps"]})
+    return result
