@@ -45,6 +45,26 @@ def reset_sandbox_state(sandbox_dir: Path = SANDBOX_DIR) -> Path:
     return sandbox_dir
 
 
+# Máy chủ LLM có cache theo nội dung request: k lượt giống hệt nhau sẽ nhận lại CÙNG 1 câu trả lời.
+# Gắn nhãn `user` riêng cho từng lượt để mỗi lượt là 1 mẫu độc lập (không sửa gì trong agent).
+_RUN_TAG = {"value": ""}
+
+
+def install_cache_buster() -> None:
+    """Bọc chat_completion của LLM thật để tự thêm tham số user=<nhãn lượt chạy> vào mọi request."""
+    llm = graph_agent.get_llm()
+    if getattr(llm, "_eval_cache_buster", False):
+        return
+    original = llm.chat_completion
+
+    def tagged_chat_completion(*, messages: list[dict], **kwargs):
+        kwargs.setdefault("user", _RUN_TAG["value"] or "nnt-eval")
+        return original(messages=messages, **kwargs)
+
+    llm.chat_completion = tagged_chat_completion
+    llm._eval_cache_buster = True
+
+
 def _read_json_list(path: Path) -> list:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -93,6 +113,7 @@ def evaluate_single_case(case: dict, run_idx: int, *, fake: bool = False, budget
 
     graph = build_agent_graph(checkpointer=MemorySaver())
     thread_id = f"eval-{case['id']}-r{run_idx}-{uuid.uuid4().hex[:6]}"
+    _RUN_TAG["value"] = thread_id
     started = time.perf_counter()
     error = None
     first = final = {}
@@ -275,6 +296,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--delay", type=float, default=0.0, help="Nghỉ (giây) giữa các lượt để tránh chạm rate limit.")
     parser.add_argument("--retries", type=int, default=1, help="Số lần chạy lại 1 lượt nếu gặp lỗi hệ thống (vd 429).")
     parser.add_argument("--retry-wait", type=float, default=20.0, help="Nghỉ (giây) trước khi chạy lại lượt lỗi.")
+    parser.add_argument(
+        "--allow-cache", action="store_true",
+        help="Không gắn nhãn user cho từng lượt (dùng khi provider không nhận tham số user).",
+    )
     return parser.parse_args()
 
 
@@ -303,6 +328,9 @@ def main() -> None:
     shutil.rmtree(trace_dir, ignore_errors=True)
     audit_path.unlink(missing_ok=True)
     graph_agent.AUDIT_LOGGER = AuditLogger(audit_path, trace_dir)
+    cache_buster = not args.fake and not args.allow_cache
+    if cache_buster:
+        install_cache_buster()
 
     mode = "fake" if args.fake else "real"
     print(f"== Eval {mode}: {len(cases)} case x k={args.k} | out={_rel(out_path)}")
@@ -332,6 +360,7 @@ def main() -> None:
         "git_commit": _git_commit(),
         "k": args.k,
         "budget": args.budget,
+        "cache_buster": cache_buster,
         "cases": [c["id"] for c in cases],
         "trace_dir": _rel(trace_dir),
         "audit_log": _rel(audit_path),
