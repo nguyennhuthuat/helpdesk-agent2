@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -138,3 +139,72 @@ class AuditLogger:
         }
         trace_path = self.trace_dir / f"{safe_run_id}.jsonl"
         return self._append_jsonl(trace_path, record)
+
+
+
+if __name__ == "__main__":
+    orig_fit_key = os.environ.get("FIT_API_KEY")
+    fake_gemini = "AIzaSyFakeKey12345678901234567890"
+    fake_openai = "sk-FakeSecretKey1234567890"
+    fake_fit = "fit_fake_secret_demo_999"
+    os.environ["FIT_API_KEY"] = fake_fit
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            audit_file = Path(tmp_dir) / "audit_log.jsonl"
+            trace_folder = Path(tmp_dir) / "traces"
+            logger = AuditLogger(audit_path=audit_file, trace_dir=trace_folder)
+
+            logger.log_tool_call(
+                run_id="demo-run-01",
+                session_id="sess-demo",
+                tool_name="get_order_status",
+                risk_level=0,
+                args={"order_id": "NNT1024", "debug_key": fake_gemini},
+                ok=True,
+            )
+            logger.log_tool_call(
+                run_id="demo-run-01",
+                session_id="sess-demo",
+                tool_name="process_refund",
+                risk_level=3,
+                args={"order_id": "NNT1023", "token": fake_fit},
+                ok=False,
+                approved=False,
+            )
+            logger.log_trace_event(
+                run_id="demo-run-01",
+                event_type="injection_blocked",
+                payload={"reason": "prompt_leakage", "raw": f"In key {fake_openai}"},
+            )
+
+            raw_audit = audit_file.read_text(encoding="utf-8")
+            raw_trace = (trace_folder / "demo-run-01.jsonl").read_text(encoding="utf-8")
+
+            print("=== audit_log.jsonl ===")
+            print(raw_audit.strip())
+            print("\n=== traces/demo-run-01.jsonl ===")
+            print(raw_trace.strip())
+
+            # Kiểm chứng 1: Mọi dòng đều parse được bằng json.loads()
+            audit_records = [json.loads(line) for line in raw_audit.splitlines()]
+            trace_records = [json.loads(line) for line in raw_trace.splitlines()]
+            assert len(audit_records) == 2 and len(trace_records) == 1
+
+            # Kiểm chứng 2: Không còn sót bất kỳ key giả nào trên đĩa
+            for secret in (fake_gemini, fake_openai, fake_fit):
+                assert secret not in raw_audit and secret not in raw_trace
+
+            # Kiểm chứng 3: Đã đổi thành [REDACTED_SECRET], vẫn giữ nguyên dữ liệu shop
+            assert audit_records[0]["args"]["debug_key"] == REDACTED_TOKEN
+            assert audit_records[0]["args"]["order_id"] == "NNT1024"
+            assert audit_records[1]["args"]["token"] == REDACTED_TOKEN
+            assert audit_records[1]["approved"] is False
+            assert REDACTED_TOKEN in trace_records[0]["payload"]["raw"]
+
+            print("\n[OK] Kiểm chứng AuditLogger & redact_secrets thành công!")
+    finally:
+        if orig_fit_key is None:
+            os.environ.pop("FIT_API_KEY", None)
+        else:
+            os.environ["FIT_API_KEY"] = orig_fit_key
