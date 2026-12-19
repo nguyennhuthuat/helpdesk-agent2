@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import operator
-from pathlib import Path
+import re
 import sqlite3
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -19,6 +20,7 @@ from src.triage import classify_message
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
 CHECKPOINT_DB_PATH: Path = DATA_DIR / "checkpoints.db"
+SKILLS_DIR: Path = DATA_DIR.parent / "skills"
 
 HITL_TOOL_NAMES = {"create_return_exchange", "process_refund"}
 
@@ -355,6 +357,18 @@ def _append_refund_record(record: dict) -> dict:
     return record_with_id
 
 
+def load_skill(skill_name: str) -> str:
+    """Đọc nội dung sổ tay quy trình từ skills/<skill_name>/SKILL.md (trả '' nếu chưa có)."""
+    clean_name = (skill_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9-_]+", clean_name):
+        return ""
+    skill_path = SKILLS_DIR / clean_name / "SKILL.md"
+    if not skill_path.is_file():
+        return ""
+
+    return skill_path.read_text(encoding="utf-8").strip()
+
+
 # ---------------------------------------------------------------------------
 # 3. Sáu Node của đồ thị LangGraph
 # ---------------------------------------------------------------------------
@@ -445,12 +459,20 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
 
     next_step = current_steps + 1
     triage = state.get("triage") or {}
-    triage_context = (
-        f"\n\n[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
-        f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
-    )
+    system_parts = [
+        AGENT_SYSTEM_PROMPT,
+        (
+            f"[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
+            f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
+        ),
+    ]
+    if triage.get("intent") == "return_warranty":
+        skill_text = load_skill("return_refund")
+        if skill_text:
+            system_parts.append(f"[Quy trình bắt buộc - SKILL return_refund]\n{skill_text}")
+
     full_messages = [
-        {"role": "system", "content": AGENT_SYSTEM_PROMPT + triage_context},
+        {"role": "system", "content": "\n\n".join(system_parts)},
         *state.get("messages", []),
     ]
 
