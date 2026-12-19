@@ -16,7 +16,11 @@ from langgraph.types import Command, interrupt
 
 from src.audit import AuditLogger
 from src.fake_llm import _propose_tool_calls, call_fake_llm
-from src.guardrails import check_secret_leakage, detect_prompt_injection, wrap_untrusted_input
+from src.guardrails import (
+    check_secret_leakage,
+    detect_prompt_injection,
+    wrap_untrusted_input,
+)
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.rag import search_policy, verify_citations
