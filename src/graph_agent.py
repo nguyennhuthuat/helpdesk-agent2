@@ -17,7 +17,7 @@ from src.fake_llm import _propose_tool_calls, call_fake_llm
 from src.guardrails import detect_prompt_injection, wrap_untrusted_input
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
-from src.rag import search_policy
+from src.rag import search_policy, verify_citations
 from src.tools import DATA_DIR, TOOL_RISK_LEVELS, TOOL_SCHEMAS, TOOLS
 from src.triage import classify_message
 
@@ -131,6 +131,7 @@ class AgentState(TypedDict):
     approved_refund: bool
     final_answer: str
     stop_reason: str
+    citation_check: dict | None
 
 
 # ---------------------------------------------------------------------------
@@ -221,12 +222,13 @@ def _build_assistant_message(reply: dict) -> dict:
     }
 
 
-def _call_real_llm(messages: list[dict]) -> dict:
-    """Gọi LLM thật kèm toàn bộ Tool đọc và Tool ghi HITL."""
+def _call_real_llm(messages: list[dict], *, with_tools: bool = True) -> dict:
+    """Gọi LLM thật kèm toàn bộ Tool đọc và Tool ghi HITL (with_tools=False: chỉ cho viết chữ)."""
+    extra = {"tools": [*AGENT_TOOL_SCHEMAS, *HITL_TOOL_SCHEMAS]} if with_tools else {}
     resp = get_llm().chat_completion(
         messages=messages,
-        tools=[*AGENT_TOOL_SCHEMAS, *HITL_TOOL_SCHEMAS],
         max_tokens=2048,
+        **extra,
     )
     msg = resp.choices[0].message
     tool_calls = []
@@ -636,6 +638,75 @@ def _prepare_messages_for_llm(messages: list[dict]) -> list[dict]:
             prepared.append({**msg, "content": wrap_untrusted_input(msg.get("content", ""))})
     return prepared
 
+
+def _collect_policy_citations(messages: list[dict]) -> list[str]:
+    """Gom mọi mã trích dẫn mà search_policy đã THỰC SỰ trả về trong lịch sử (kể cả lượt trước)."""
+    citations: list[str] = []
+    for msg in messages:
+        if msg.get("role") != "tool":
+            continue
+        try:
+            result = json.loads(msg.get("content") or "{}")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict) and result.get("ok"):
+            for chunk in result.get("chunks") or []:
+                if chunk.get("citation") and chunk["citation"] not in citations:
+                    citations.append(chunk["citation"])
+    return citations
+
+
+def _check_answer_citations(state: AgentState, answer: str) -> dict | None:
+    """Kiểm trích dẫn bằng code. Trả None nếu lượt này không dính tới chính sách (không cần kiểm)."""
+    searched_this_turn = any(
+        h["tool"] == "search_policy" and h["result"].get("ok")
+        for h in state.get("tool_history", [])
+    )
+    retrieved = _collect_policy_citations(state.get("messages", []))
+    check = verify_citations(answer, retrieved)
+    if not searched_this_turn and not check["has_citations"]:
+        return None
+    return {**check, "retrieved_citations": retrieved, "retried": False}
+
+
+def _build_citation_fix_request(check: dict) -> str:
+    """Soạn lời nhắc LLM sửa trích dẫn: nói rõ lỗi gì và chỉ được dùng mã nào."""
+    retrieved = check["retrieved_citations"]
+    if check["invalid_citations"]:
+        problem = (
+            "có mã trích dẫn KHÔNG nằm trong kết quả search_policy: "
+            + ", ".join(check["invalid_citations"])
+        )
+    else:
+        problem = "chưa gắn mã trích dẫn cho các ý chính sách"
+    if retrieved:
+        rule = "mỗi ý chính sách gắn mã lấy ĐÚNG từ danh sách hợp lệ: " + ", ".join(f"[{c}]" for c in retrieved)
+    else:
+        rule = "bỏ toàn bộ mã trích dẫn vì chưa tra cứu tài liệu nào"
+    return (
+        f"[Hệ thống kiểm tra trích dẫn] Câu trả lời vừa rồi {problem}. "
+        f"Hãy viết lại câu trả lời cho khách, giữ nguyên nội dung đúng, {rule}. "
+        "Chỉ trả về câu trả lời cuối cùng, không giải thích thêm."
+    )
+
+
+def _retry_fix_citations(full_messages: list[dict], answer: str, check: dict) -> tuple[str, dict]:
+    """Nhắc LLM sửa trích dẫn ĐÚNG 1 LẦN (không cho gọi Tool), rồi kiểm lại bằng code."""
+    fix_messages = [
+        *full_messages,
+        {"role": "assistant", "content": answer},
+        {"role": "user", "content": _build_citation_fix_request(check)},
+    ]
+    try:
+        fixed = _call_real_llm(fix_messages, with_tools=False)["content"]
+    except Exception as err:  # noqa: BLE001
+        return answer, {**check, "retried": True, "retry_error": str(err)}
+    if not fixed:
+        return answer, {**check, "retried": True}
+    new_check = verify_citations(fixed, check["retrieved_citations"])
+    return fixed, {**new_check, "retrieved_citations": check["retrieved_citations"], "retried": True}
+
+
 def llm_node(state: AgentState, config: RunnableConfig) -> dict:
     """Node 2: Kiểm tra ngân sách bước, gọi LLM để chọn Tool hoặc trả lời cuối."""
     cfg = _get_cfg(config)
@@ -689,10 +760,15 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
 
     if not reply["tool_calls"]:
         answer = reply["content"] or "Xin lỗi, hệ thống chưa tạo được câu trả lời. Bạn vui lòng thử lại nhé!"
+        # Kiểm trích dẫn [docN#M] bằng code; thiếu/sai thì nhắc LLM sửa 1 lần
+        citation_check = _check_answer_citations(state, answer)
+        if citation_check and not citation_check["ok"] and not fake:
+            answer, citation_check = _retry_fix_citations(full_messages, answer, citation_check)
         return {
             "steps": next_step,
             "final_answer": answer,
             "stop_reason": "completed",
+            "citation_check": citation_check,
             "messages": [{"role": "assistant", "content": answer}],
         }
 
@@ -1058,6 +1134,7 @@ def _format_graph_output(raw_state: dict) -> dict:
         "triage": raw_state.get("triage"),
         "tool_calls": raw_state.get("tool_history", []),
         "approved_refund": raw_state.get("approved_refund", False),
+        "citation_check": raw_state.get("citation_check"),
         "customer_id": raw_state.get("customer_id"),
         "session_id": raw_state.get("session_id", ""),
     }
@@ -1099,6 +1176,7 @@ def run_turn(
         "approved_refund": False,
         "final_answer": "",
         "stop_reason": "",
+        "citation_check": None,
     }
     raw_state = app.invoke(turn_input, config=config)
 
