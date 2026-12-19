@@ -15,6 +15,7 @@ from langgraph.types import Command, interrupt
 
 from src.fake_llm import call_fake_llm
 from src.llm_client import get_llm
+from src.memory_store import save_fact
 from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
 from src.triage import classify_message
 
@@ -360,13 +361,89 @@ def _append_refund_record(record: dict) -> dict:
 def load_skill(skill_name: str) -> str:
     """Đọc nội dung sổ tay quy trình từ skills/<skill_name>/SKILL.md (trả '' nếu chưa có)."""
     clean_name = (skill_name or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9-_]+", clean_name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", clean_name):
         return ""
     skill_path = SKILLS_DIR / clean_name / "SKILL.md"
     if not skill_path.is_file():
         return ""
 
     return skill_path.read_text(encoding="utf-8").strip()
+
+
+def _extract_facts_from_text(text: str) -> dict[str, str]:
+    """Quét nhanh các thuộc tính cầu lông (size giày, mức căng, bản vợt) từ 1 đoạn văn bản."""
+    found: dict[str, str] = {}
+    if not text:
+        return found
+
+    m_size = re.search(
+        r"\b(?:size\s*(?:giày\s*)?(?:của\s+mình\s+|mình\s+)?(?:là\s+)?|"
+        r"(?:đi|mang)\s+(?:giày\s*)?(?:size\s*)?)(3[5-9]|4[0-6])\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_size:
+        found["shoe_size"] = m_size.group(1)
+
+    m_tension = re.search(
+        r"(?:căng|đan|mức\s*cân)\s*(?:vợt\s*|cước\s*)?(\d{1,2}(?:[.,]\d)?)\s*kg\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_tension:
+        kg_str = m_tension.group(1).replace(",", ".")
+        if 6.0 <= float(kg_str) <= 18.0:
+            found["preferred_tension_kg"] = f"{kg_str}kg"
+
+    m_racket = re.search(r"\b([345]U)\b", text, re.IGNORECASE)
+    if m_racket:
+        found["racket_weight"] = m_racket.group(1).upper()
+
+    return found
+
+
+def extract_and_save_facts(
+    customer_id: str | None,
+    session_id: str,
+    user_message: str,
+    tool_history: list[dict] | None = None,
+) -> list[dict]:
+    """Rút trích fact từ tool_history và user_message rồi lưu bền vững kèm source và date."""
+    if not customer_id:
+        return []
+
+    saved: dict[str, dict] = {}
+
+    # 1. Lấy bổ sung từ đơn hàng của chính khách (nếu đã tra trong lượt)
+    for item in tool_history or []:
+        tool_name = item.get("tool")
+        res = item.get("result") or {}
+        if not res.get("ok"):
+            continue
+
+        if tool_name == "get_order_status":
+            if res.get("phone") and res.get("phone") != customer_id:
+                continue
+            order_source = f"order:{res.get('order_id', 'unknown')}"
+            if res.get("customer_name"):
+                saved["customer_name"] = save_fact(customer_id, "customer_name", res["customer_name"], source=order_source)
+            items_text = ", ".join(res.get("items") or [])
+            for key, val in _extract_facts_from_text(items_text).items():
+                saved[key] = save_fact(customer_id, key, val, source=order_source)
+
+        elif tool_name == "lookup_orders_by_phone" and res.get("phone") == customer_id:
+            for order in res.get("orders") or []:
+                order_source = f"order:{order.get('order_id', 'unknown')}"
+                items_text = ", ".join(order.get("items") or [])
+                for key, val in _extract_facts_from_text(items_text).items():
+                    saved[key] = save_fact(customer_id, key, val, source=order_source)
+
+    # 2. Ưu tiên thông tin khách vừa tự nói trong phiên hiện tại (ghi đè nếu mới hơn)
+    session_source = f"session:{session_id}"
+    for key, val in _extract_facts_from_text(user_message).items():
+        saved[key] = save_fact(customer_id, key, val, source=session_source)
+
+    return list(saved.values())
 
 
 # ---------------------------------------------------------------------------
