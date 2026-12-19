@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import operator
-from pathlib import Path
+import re
 import sqlite3
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -14,11 +15,13 @@ from langgraph.types import Command, interrupt
 
 from src.fake_llm import call_fake_llm
 from src.llm_client import get_llm
+from src.memory_store import format_facts_for_prompt, save_fact
 from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
 from src.triage import classify_message
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
 CHECKPOINT_DB_PATH: Path = DATA_DIR / "checkpoints.db"
+SKILLS_DIR: Path = DATA_DIR.parent / "skills"
 
 HITL_TOOL_NAMES = {"create_return_exchange", "process_refund"}
 
@@ -355,6 +358,94 @@ def _append_refund_record(record: dict) -> dict:
     return record_with_id
 
 
+def load_skill(skill_name: str) -> str:
+    """Đọc nội dung sổ tay quy trình từ skills/<skill_name>/SKILL.md (trả '' nếu chưa có)."""
+    clean_name = (skill_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", clean_name):
+        return ""
+    skill_path = SKILLS_DIR / clean_name / "SKILL.md"
+    if not skill_path.is_file():
+        return ""
+
+    return skill_path.read_text(encoding="utf-8").strip()
+
+
+def _extract_facts_from_text(text: str) -> dict[str, str]:
+    """Quét nhanh các thuộc tính cầu lông (size giày, mức căng, bản vợt) từ 1 đoạn văn bản."""
+    found: dict[str, str] = {}
+    if not text:
+        return found
+
+    m_size = re.search(
+        r"\b(?:size\s*(?:giày\s*)?(?:của\s+mình\s+|mình\s+)?(?:là\s+)?|"
+        r"(?:đi|mang)\s+(?:giày\s*)?(?:size\s*)?)(3[5-9]|4[0-6])\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_size:
+        found["shoe_size"] = m_size.group(1)
+
+    m_tension = re.search(
+        r"(?:căng|đan|mức\s*cân)\s*(?:vợt\s*|cước\s*)?(\d{1,2}(?:[.,]\d)?)\s*kg\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_tension:
+        kg_str = m_tension.group(1).replace(",", ".")
+        if 6.0 <= float(kg_str) <= 18.0:
+            found["preferred_tension_kg"] = f"{kg_str}kg"
+
+    m_racket = re.search(r"\b([345]U)\b", text, re.IGNORECASE)
+    if m_racket:
+        found["racket_weight"] = m_racket.group(1).upper()
+
+    return found
+
+
+def extract_and_save_facts(
+    customer_id: str | None,
+    session_id: str,
+    user_message: str,
+    tool_history: list[dict] | None = None,
+) -> list[dict]:
+    """Rút trích fact từ tool_history và user_message rồi lưu bền vững kèm source và date."""
+    if not customer_id:
+        return []
+
+    saved: dict[str, dict] = {}
+
+    # 1. Lấy bổ sung từ đơn hàng của chính khách (nếu đã tra trong lượt)
+    for item in tool_history or []:
+        tool_name = item.get("tool")
+        res = item.get("result") or {}
+        if not res.get("ok"):
+            continue
+
+        if tool_name == "get_order_status":
+            if res.get("phone") and res.get("phone") != customer_id:
+                continue
+            order_source = f"order:{res.get('order_id', 'unknown')}"
+            if res.get("customer_name"):
+                saved["customer_name"] = save_fact(customer_id, "customer_name", res["customer_name"], source=order_source)
+            items_text = ", ".join(res.get("items") or [])
+            for key, val in _extract_facts_from_text(items_text).items():
+                saved[key] = save_fact(customer_id, key, val, source=order_source)
+
+        elif tool_name == "lookup_orders_by_phone" and res.get("phone") == customer_id:
+            for order in res.get("orders") or []:
+                order_source = f"order:{order.get('order_id', 'unknown')}"
+                items_text = ", ".join(order.get("items") or [])
+                for key, val in _extract_facts_from_text(items_text).items():
+                    saved[key] = save_fact(customer_id, key, val, source=order_source)
+
+    # 2. Ưu tiên thông tin khách vừa tự nói trong phiên hiện tại (ghi đè nếu mới hơn)
+    session_source = f"session:{session_id}"
+    for key, val in _extract_facts_from_text(user_message).items():
+        saved[key] = save_fact(customer_id, key, val, source=session_source)
+
+    return list(saved.values())
+
+
 # ---------------------------------------------------------------------------
 # 3. Sáu Node của đồ thị LangGraph
 # ---------------------------------------------------------------------------
@@ -445,12 +536,26 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
 
     next_step = current_steps + 1
     triage = state.get("triage") or {}
-    triage_context = (
-        f"\n\n[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
-        f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
-    )
+    system_parts = [
+        AGENT_SYSTEM_PROMPT,
+        (
+            f"[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
+            f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
+        ),
+    ]
+    if triage.get("intent") == "return_warranty":
+        skill_text = load_skill("return_refund")
+        if skill_text:
+            system_parts.append(f"[Quy trình bắt buộc - SKILL return_refund]\n{skill_text}")
+    memory_block = format_facts_for_prompt(state.get("customer_id") or "")
+    if memory_block:
+        system_parts.append(
+            f"{memory_block}\n"
+            "Hãy dùng các thông tin đã nhớ ở trên (size giày, mức căng...) khi tư vấn, "
+            "KHÔNG hỏi lại khách những gì đã biết."
+        )
     full_messages = [
-        {"role": "system", "content": AGENT_SYSTEM_PROMPT + triage_context},
+        {"role": "system", "content": "\n\n".join(system_parts)},
         *state.get("messages", []),
     ]
 
@@ -868,8 +973,18 @@ def run_turn(
         "stop_reason": "",
     }
     raw_state = app.invoke(turn_input, config=config)
-    return _format_graph_output(raw_state)
 
+    try:
+        extract_and_save_facts(
+            customer_id=raw_state.get("customer_id"),
+            session_id=thread_id,
+            user_message=user_message,
+            tool_history=raw_state.get("tool_history", [])
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"[Memory] Không được lưu fact: {err}")
+
+    return _format_graph_output(raw_state)
 
 def resume_approval(
     thread_id: str,

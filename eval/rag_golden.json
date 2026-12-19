@@ -1,0 +1,10 @@
+[
+  {"id": "g01", "question": "Mua giày xong bao nhiêu ngày thì được đổi trả?", "expected_citations": ["doc1#1"]},
+  {"id": "g02", "question": "Giày FINAL-SALE có được đổi trả không?", "expected_citations": ["doc1#2"]},
+  {"id": "g03", "question": "Vợt đã đan cước rồi có bảo hành khung nếu bị nứt không?", "expected_citations": ["doc2#1", "doc2#2"]},
+  {"id": "g04", "question": "Người mới chơi nên căng vợt bao nhiêu kg?", "expected_citations": ["doc3#2"]},
+  {"id": "g05", "question": "Đơn hàng bao nhiêu thì được miễn phí vận chuyển nội thành?", "expected_citations": ["doc4#1"]},
+  {"id": "g06", "question": "Shop có cho thanh toán khi nhận hàng không?", "expected_citations": ["doc4#3"]},
+  {"id": "g07", "question": "Vợt 3U hay 4U hợp với người mới tập, lực tay yếu?", "expected_citations": ["doc5#1"]},
+  {"id": "g08", "question": "Chi nhánh mở cửa lúc mấy giờ?", "expected_citations": ["doc6#2"]}
+]
