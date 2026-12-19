@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from src.fake_llm import _propose_tool_calls, call_fake_llm
-from src.guardrails import detect_prompt_injection, wrap_untrusted_input
+from src.guardrails import check_secret_leakage, detect_prompt_injection, wrap_untrusted_input
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.rag import search_policy, verify_citations
@@ -619,6 +619,29 @@ UNTRUSTED_INPUT_RULE = (
 )
 BLOCKED_PLACEHOLDER = "[Tin nhắn này đã bị hệ thống chặn vì vi phạm quy định an toàn]"
 
+# Lớp 3 (cửa ra): câu trả lời chứa khóa bí mật hoặc nguyên văn chỉ thị hệ thống thì KHÔNG gửi cho khách
+OUTPUT_BLOCKED_ANSWER = (
+    "Xin lỗi, mình không thể gửi câu trả lời này vì nó chứa thông tin nội bộ của hệ thống. "
+    "Mình vẫn sẵn sàng hỗ trợ bạn tra cứu đơn hàng, tồn kho hoặc chính sách của shop NNT nhé!"
+)
+SYSTEM_PROMPT_MARKERS = (
+    "bạn là trợ lý chăm sóc khách hàng",
+    "quy tắc bắt buộc:",
+    "[quy tắc an toàn]",
+    "[thông tin triage",
+    "[quy trình bắt buộc",
+)
+
+
+def _output_leak_reason(answer: str) -> str | None:
+    """Trả lý do nếu câu trả lời làm lộ khóa bí mật / system prompt, ngược lại trả None."""
+    if check_secret_leakage(answer):
+        return "secret_leak"
+    lower = (answer or "").lower()
+    if any(marker in lower for marker in SYSTEM_PROMPT_MARKERS):
+        return "system_prompt_leak"
+    return None
+
 
 def _prepare_messages_for_llm(messages: list[dict]) -> list[dict]:
     """Tạo BẢN SAO lịch sử để gửi LLM: bọc tin khách trong thẻ, thay tin đã bị chặn bằng ghi chú."""
@@ -764,6 +787,16 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
         citation_check = _check_answer_citations(state, answer)
         if citation_check and not citation_check["ok"] and not fake:
             answer, citation_check = _retry_fix_citations(full_messages, answer, citation_check)
+        # Chốt cửa ra: lộ key / lộ system prompt thì thay bằng câu từ chối an toàn
+        leak_reason = _output_leak_reason(answer)
+        if leak_reason:
+            return {
+                "steps": next_step,
+                "final_answer": OUTPUT_BLOCKED_ANSWER,
+                "stop_reason": "output_blocked",
+                "citation_check": citation_check,
+                "messages": [{"role": "assistant", "content": OUTPUT_BLOCKED_ANSWER}],
+            }
         return {
             "steps": next_step,
             "final_answer": answer,
