@@ -1,0 +1,904 @@
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import operator
+from pathlib import Path
+import sqlite3
+from typing import Annotated, TypedDict
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+
+from src.fake_llm import call_fake_llm
+from src.llm_client import get_llm
+from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
+from src.triage import classify_message
+
+REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
+CHECKPOINT_DB_PATH: Path = DATA_DIR / "checkpoints.db"
+
+HITL_TOOL_NAMES = {"create_return_exchange", "process_refund"}
+
+AGENT_SYSTEM_PROMPT = """
+Bạn là trợ lý chăm sóc khách hàng của shop cầu lông NNT Badminton.
+Quy tắc bắt buộc:
+- Luôn trả lời bằng tiếng Việt lịch sự, ngắn gọn, chính xác.
+- Khi cần kiểm tra đơn hàng hoặc tồn kho/giá sản phẩm, BẮT BUỘC gọi Tool để lấy dữ liệu thật, không tự bịa số liệu.
+- Nếu Tool báo không tìm thấy đơn hàng hoặc hết hàng, hãy báo trung thực theo đúng kết quả Tool (kèm gợi ý nếu có), KHÔNG gọi lặp lại cùng một lệnh y hệt.
+- Với yêu cầu hoàn tiền hoặc đổi trả: luôn tra đơn hàng trước rồi mới gọi `process_refund` hoặc `create_return_exchange`. Mọi thao tác này phải qua nhân viên duyệt, tuyệt đối không khẳng định đã hoàn tiền/đổi trả thành công khi chưa được duyệt.
+""".strip()
+
+HITL_TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "create_return_exchange",
+            "description": (
+                "Gửi yêu cầu đổi trả / đổi size cho đơn hàng (tác dụng phụ Mức 2, bắt buộc nhân viên duyệt). "
+                "Luôn gọi get_order_status kiểm tra đơn trước khi dùng."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "Mã đơn hàng dạng NNTxxxx."},
+                    "reason": {"type": "string", "description": "Lý do khách muốn đổi trả."},
+                    "target_variant": {
+                        "type": "string",
+                        "description": "Size hoặc biến thể muốn đổi sang (nếu có).",
+                    },
+                },
+                "required": ["order_id", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "process_refund",
+            "description": (
+                "Gửi yêu cầu hoàn tiền giả lập cho đơn hàng (tác dụng phụ Mức 3, bắt buộc nhân viên duyệt). "
+                "Luôn gọi get_order_status kiểm tra đơn trước khi dùng."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string", "description": "Mã đơn hàng dạng NNTxxxx."},
+                    "amount_vnd": {"type": "integer", "description": "Số tiền hoàn dự kiến (VNĐ)."},
+                    "reason": {"type": "string", "description": "Lý do hoàn tiền."},
+                },
+                "required": ["order_id", "amount_vnd", "reason"],
+            },
+        },
+    },
+]
+
+
+class AgentState(TypedDict):
+    """Trạng thái dùng chung xuyên suốt các Node trong LangGraph."""
+
+    messages: Annotated[list[dict], operator.add]
+    session_id: str
+    customer_id: str | None
+    triage: dict | None
+    steps: int
+    tool_history: list[dict]
+    pending_approval: dict | None
+    approved_refund: bool
+    final_answer: str
+    stop_reason: str
+
+
+# ---------------------------------------------------------------------------
+# 1. Bộ phát hiện lặp tương thích Checkpointer (khôi phục từ tool_history)
+# ---------------------------------------------------------------------------
+class LoopDetector:
+    """Theo dõi 2 tín hiệu lặp: trùng (tool, tham số) hoặc trùng kết quả liên tiếp."""
+
+    def __init__(self, max_repeat: int = 3) -> None:
+        self.max_repeat = max_repeat
+        self.action_counts: dict[tuple[str, str], int] = {}
+        self.recent_observations: list[str] = []
+
+    @classmethod
+    def from_history(cls, tool_history: list[dict], max_repeat: int = 3) -> LoopDetector:
+        """Khôi phục bộ đếm lặp từ tool_history (dạng dict thuần lưu được trong Checkpointer)."""
+        detector = cls(max_repeat=max_repeat)
+        for item in tool_history:
+            args_key = json.dumps(item.get("args"), sort_keys=True, ensure_ascii=False)
+            key = (item.get("tool", ""), args_key)
+            detector.action_counts[key] = detector.action_counts.get(key, 0) + 1
+            obs_text = json.dumps(item.get("result"), ensure_ascii=False)
+            detector.recent_observations.append(obs_text)
+        return detector
+
+    def is_repeated_action(self, tool_name: str, args: dict | None) -> bool:
+        args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        key = (tool_name, args_key)
+        self.action_counts[key] = self.action_counts.get(key, 0) + 1
+        return self.action_counts[key] >= self.max_repeat
+
+    def is_repeated_observation(self, obs_text: str) -> bool:
+        self.recent_observations.append(obs_text)
+        if len(self.recent_observations) < self.max_repeat:
+            return False
+        return len(set(self.recent_observations[-self.max_repeat :])) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2. Các hàm trợ giúp nội bộ
+# ---------------------------------------------------------------------------
+def _get_cfg(config: RunnableConfig | None) -> dict:
+    """Lấy cấu hình runtime (fake, budget, demo_loop...) từ LangGraph config."""
+    if not config:
+        return {}
+    return dict(config.get("configurable", {}))
+
+
+def _build_history_summary(
+    messages: list[dict],
+    customer_id: str | None = None,
+    max_items: int = 6,
+) -> str | None:
+    """Tóm tắt ngắn các lượt chat trước đó và SĐT khách (nếu có) cho Triage."""
+    lines: list[str] = []
+    if customer_id:
+        lines.append(f"Số điện thoại khách hiện tại: {customer_id}")
+
+    prior_turns = [
+        m for m in messages[:-1] if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+    for msg in prior_turns[-max_items:]:
+        speaker = "Khách" if msg["role"] == "user" else "Trợ lý"
+        lines.append(f"{speaker}: {msg['content']}")
+
+    return "\n".join(lines) if lines else None
+
+
+def _build_assistant_message(reply: dict) -> dict:
+    """Đóng gói phản hồi có tool_calls theo đúng chuẩn message của OpenAI."""
+    return {
+        "role": "assistant",
+        "content": reply["content"] or None,
+        "tool_calls": [
+            {
+                "id": c["id"],
+                "type": "function",
+                "function": {
+                    "name": c["name"],
+                    "arguments": json.dumps(
+                        c["args"] if isinstance(c["args"], dict) else {},
+                        ensure_ascii=False,
+                    ),
+                },
+            }
+            for c in reply["tool_calls"]
+        ],
+    }
+
+
+def _call_real_llm(messages: list[dict]) -> dict:
+    """Gọi LLM thật kèm toàn bộ Tool đọc và Tool ghi HITL."""
+    resp = get_llm().chat_completion(
+        messages=messages,
+        tools=[*TOOL_SCHEMAS, *HITL_TOOL_SCHEMAS],
+        max_tokens=2048,
+    )
+    msg = resp.choices[0].message
+    tool_calls = []
+    for tc in msg.tool_calls or []:
+        try:
+            args = json.loads(tc.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = None
+        tool_calls.append({"id": tc.id, "name": tc.function.name, "args": args})
+
+    return {
+        "content": (msg.content or "").strip(),
+        "tool_calls": tool_calls,
+    }
+
+
+def _current_turn_slice(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Tìm câu hỏi user mới nhất và cắt riêng các tin nhắn của lượt hiện tại."""
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "user":
+            return messages[idx].get("content", ""), messages[idx:]
+    return "", messages
+
+
+def _call_fake_llm_for_graph(
+    state: AgentState,
+    step: int,
+    *,
+    demo_loop: bool = False,
+) -> dict:
+    """Gọi model giả lập offline: hỗ trợ nhiều lượt và giả lập gọi tool HITL."""
+    user_message, turn_msgs = _current_turn_slice(state.get("messages", []))
+
+    if not demo_loop:
+        tool_history = state.get("tool_history", [])
+        lower = user_message.lower()
+        already_hitl = any(h["tool"] in HITL_TOOL_NAMES for h in tool_history)
+        ok_order = next(
+            (
+                h["result"]
+                for h in tool_history
+                if h["tool"] == "get_order_status" and h["result"].get("ok")
+            ),
+            None,
+        )
+        if ok_order and not already_hitl:
+            if "hoàn tiền" in lower:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"call_refund_{step}",
+                            "name": "process_refund",
+                            "args": {
+                                "order_id": ok_order["order_id"],
+                                "amount_vnd": ok_order.get("total_vnd", 0),
+                                "reason": user_message,
+                            },
+                        }
+                    ],
+                }
+            if "đổi trả" in lower or "đổi size" in lower:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"call_return_{step}",
+                            "name": "create_return_exchange",
+                            "args": {
+                                "order_id": ok_order["order_id"],
+                                "reason": user_message,
+                            },
+                        }
+                    ],
+                }
+
+        # Nếu lượt trước trong cùng phiên đã nhắc mã đơn (triage trích được từ history),
+        # hỗ trợ --fake tra luôn đơn đó khi câu hiện tại nói tắt ("đơn đó tới đâu rồi")
+        triage = state.get("triage") or {}
+        has_tool_obs = any(m.get("role") == "tool" for m in turn_msgs)
+        if (
+            not has_tool_obs
+            and triage.get("order_id")
+            and triage.get("intent") in ("order_lookup", "return_warranty")
+            and triage["order_id"].lower() not in lower
+        ):
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"call_order_{step}",
+                        "name": "get_order_status",
+                        "args": {"order_id": triage["order_id"]},
+                    }
+                ],
+            }
+
+    return call_fake_llm(turn_msgs, user_message, step, demo_loop=demo_loop)
+
+
+def _execute_one_tool(name: str, args: dict | None) -> dict:
+    """Chạy đúng 1 Tool an toàn: chặn ảo giác tên tool và lỗi sai tham số."""
+    if name not in TOOLS:
+        return {
+            "ok": False,
+            "error": "unknown_tool",
+            "hint": f"Tool '{name}' không tồn tại. Chỉ được gọi: {list(TOOLS.keys())}.",
+        }
+    if not isinstance(args, dict):
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "hint": f"Tham số gọi {name} phải là một JSON object (dict).",
+        }
+    try:
+        return TOOLS[name](**args)
+    except TypeError as err:
+        return {"ok": False, "error": "invalid_arguments", "hint": f"Sai tham số gọi {name}: {err}"}
+    except Exception as err:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": "tool_execution_error",
+            "hint": f"Lỗi khi chạy {name}: {err}. Hãy kiểm tra lại kiểu dữ liệu tham số.",
+        }
+
+
+def _close_aborted_calls(remaining_calls: list[dict], error: str, hint: str) -> list[dict]:
+    """Đóng các tool_call_id chưa kịp chạy để lịch sử messages không bị lỗi ở lượt sau."""
+    payload = json.dumps({"ok": False, "error": error, "hint": hint}, ensure_ascii=False)
+    return [
+        {"role": "tool", "tool_call_id": tc["id"], "content": payload} for tc in remaining_calls
+    ]
+
+
+def _normalize_decision(decision: str | bool | None) -> str:
+    """Chuẩn hóa quyết định của người duyệt về 'approved' hoặc 'rejected'."""
+    if isinstance(decision, bool):
+        return "approved" if decision else "rejected"
+    val = str(decision or "").strip().lower()
+    if val in {"a", "approve", "approved", "yes", "y", "true", "duyet", "duyệt"}:
+        return "approved"
+    return "rejected"
+
+
+def _load_refunds() -> list[dict]:
+    """Đọc danh sách giao dịch hoàn tiền/đổi trả đã duyệt từ data/refunds.json."""
+    if not REFUNDS_FILE.exists():
+        return []
+    with open(REFUNDS_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, list) else []
+
+
+def _append_refund_record(record: dict) -> dict:
+    """Ghi thêm 1 giao dịch hoàn tiền/đổi trả đã được nhân viên phê duyệt."""
+    REFUNDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    records = _load_refunds()
+    today = datetime.now().strftime("%Y%m%d")
+    prefix = "RF" if record.get("action") == "process_refund" else "EX"
+    record_with_id = {
+        "refund_id": f"{prefix}-{today}-{len(records) + 1:03d}",
+        **record,
+        "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    records.append(record_with_id)
+    with open(REFUNDS_FILE, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=2)
+    return record_with_id
+
+
+# ---------------------------------------------------------------------------
+# 3. Sáu Node của đồ thị LangGraph
+# ---------------------------------------------------------------------------
+def triage_node(state: AgentState, config: RunnableConfig) -> dict:
+    """Node 1: Phân loại ý định và chặn sớm các ca ngoài phạm vi / thiếu thông tin."""
+    cfg = _get_cfg(config)
+    fake = bool(cfg.get("fake", False))
+
+    messages = state.get("messages", [])
+    user_message = messages[-1]["content"] if messages else ""
+    history_summary = _build_history_summary(
+        messages=messages,
+        customer_id=state.get("customer_id"),
+    )
+
+    try:
+        triage = classify_message(
+            user_message,
+            history_summary=history_summary,
+            fake=fake,
+        )
+    except ValueError:
+        answer = (
+            "Xin lỗi, hệ thống chưa thể phân loại chính xác yêu cầu của bạn. "
+            "Bạn vui lòng nhắn lại rõ ràng hơn hoặc chờ nhân viên của shop hỗ trợ nhé!"
+        )
+        return {
+            "triage": None,
+            "final_answer": answer,
+            "stop_reason": "triage_failed",
+            "messages": [{"role": "assistant", "content": answer}],
+        }
+
+    triage_dict = triage.model_dump()
+    customer_id = state.get("customer_id") or triage.phone
+
+    if triage.status == "out_of_scope":
+        answer = (
+            "Xin lỗi, mình là trợ lý của shop cầu lông NNT Badminton nên chỉ hỗ trợ các câu hỏi về "
+            "vợt, giày, phụ kiện cầu lông và đơn hàng của shop nhé!"
+        )
+        return {
+            "triage": triage_dict,
+            "customer_id": customer_id,
+            "final_answer": answer,
+            "stop_reason": "out_of_scope",
+            "messages": [{"role": "assistant", "content": answer}],
+        }
+
+    if triage.status == "insufficient_data":
+        answer = (
+            "Để shop NNT kiểm tra chính xác cho bạn, vui lòng cung cấp thêm mã đơn hàng "
+            "(dạng NNTxxxx, ví dụ NNT1024) hoặc số điện thoại đặt hàng nhé!"
+        )
+        return {
+            "triage": triage_dict,
+            "customer_id": customer_id,
+            "final_answer": answer,
+            "stop_reason": "insufficient_data",
+            "messages": [{"role": "assistant", "content": answer}],
+        }
+
+    return {
+        "triage": triage_dict,
+        "customer_id": customer_id,
+        "stop_reason": "",
+    }
+
+
+def llm_node(state: AgentState, config: RunnableConfig) -> dict:
+    """Node 2: Kiểm tra ngân sách bước, gọi LLM để chọn Tool hoặc trả lời cuối."""
+    cfg = _get_cfg(config)
+    budget = int(cfg.get("budget", 6))
+    fake = bool(cfg.get("fake", False))
+    demo_loop = bool(cfg.get("demo_loop", False))
+
+    current_steps = state.get("steps", 0)
+    if current_steps >= budget:
+        answer = (
+            f"Xin lỗi, trợ lý đã chạm giới hạn tối đa {budget} bước xử lý mà chưa hoàn tất câu trả lời. "
+            "Mình đã ghi nhận các thông tin tra được để nhân viên shop NNT hỗ trợ tiếp cho bạn!"
+        )
+        return {
+            "final_answer": answer,
+            "stop_reason": "budget_exceeded",
+            "messages": [{"role": "assistant", "content": answer}],
+        }
+
+    next_step = current_steps + 1
+    triage = state.get("triage") or {}
+    triage_context = (
+        f"\n\n[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
+        f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
+    )
+    full_messages = [
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT + triage_context},
+        *state.get("messages", []),
+    ]
+
+    reply = (
+        _call_fake_llm_for_graph(state, next_step, demo_loop=demo_loop)
+        if fake
+        else _call_real_llm(full_messages)
+    )
+
+    if not reply["tool_calls"]:
+        answer = reply["content"] or "Xin lỗi, hệ thống chưa tạo được câu trả lời. Bạn vui lòng thử lại nhé!"
+        return {
+            "steps": next_step,
+            "final_answer": answer,
+            "stop_reason": "completed",
+            "messages": [{"role": "assistant", "content": answer}],
+        }
+
+    return {
+        "steps": next_step,
+        "messages": [_build_assistant_message(reply)],
+        "stop_reason": "",
+    }
+
+
+def tool_node(state: AgentState) -> dict:
+    """Node 3: Chạy Tool đọc có LoopDetector, hoặc chặn Tool nhạy cảm chuyển sang HITL."""
+    messages = state.get("messages", [])
+    last_msg = messages[-1] if messages else {}
+    tool_calls = last_msg.get("tool_calls") or []
+
+    step = state.get("steps", 0)
+    new_history = list(state.get("tool_history", []))
+    detector = LoopDetector.from_history(new_history, max_repeat=3)
+    new_messages: list[dict] = []
+
+    for idx, tc in enumerate(tool_calls):
+        call_id = tc["id"]
+        name = tc["function"]["name"]
+        try:
+            args = json.loads(tc["function"].get("arguments") or "{}")
+        except json.JSONDecodeError:
+            args = None
+
+        # Chốt chặn Tool nhạy cảm (Mức 2 & Mức 3) -> chuyển sang chốt duyệt HITL
+        if name in HITL_TOOL_NAMES:
+            if not isinstance(args, dict):
+                err_res = {
+                    "ok": False,
+                    "error": "invalid_arguments",
+                    "hint": f"Tham số gọi {name} phải là JSON object hợp lệ.",
+                }
+                new_history.append({"step": step, "tool": name, "args": args, "result": err_res})
+                new_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps(err_res, ensure_ascii=False),
+                    }
+                )
+                continue
+
+            new_messages.extend(
+                _close_aborted_calls(
+                    tool_calls[idx + 1 :],
+                    "deferred_for_approval",
+                    "Tạm hoãn vì thao tác trước đó đang chờ nhân viên duyệt.",
+                )
+            )
+            return {
+                "messages": new_messages,
+                "tool_history": new_history,
+                "pending_approval": {
+                    "tool_call_id": call_id,
+                    "tool": name,
+                    "args": args,
+                    "step": step,
+                    "session_id": state.get("session_id", ""),
+                    "customer_id": state.get("customer_id"),
+                },
+                "stop_reason": "waiting_approval",
+            }
+
+        # Tín hiệu lặp 1: gọi trùng (tool, args) đến lần thứ 3
+        if detector.is_repeated_action(name, args):
+            answer = (
+                "Hệ thống phát hiện thao tác tra cứu bị lặp lại mà chưa có thông tin mới. "
+                "Mình đã dừng xử lý tự động và chuyển yêu cầu này sang nhân viên shop NNT hỗ trợ bạn trực tiếp!"
+            )
+            new_messages.extend(
+                _close_aborted_calls(
+                    tool_calls[idx:],
+                    "loop_detected",
+                    "Đã dừng do lặp lại cùng một thao tác quá 3 lần.",
+                )
+            )
+            new_messages.append({"role": "assistant", "content": answer})
+            return {
+                "messages": new_messages,
+                "tool_history": new_history,
+                "pending_approval": None,
+                "final_answer": answer,
+                "stop_reason": "loop_detected",
+            }
+
+        # Thực thi Tool đọc
+        result = _execute_one_tool(name, args)
+        obs_text = json.dumps(result, ensure_ascii=False)
+        new_history.append({"step": step, "tool": name, "args": args, "result": result})
+        new_messages.append({"role": "tool", "tool_call_id": call_id, "content": obs_text})
+
+        # Tín hiệu lặp 2: 3 kết quả trả về liên tiếp giống hệt nhau
+        if detector.is_repeated_observation(obs_text):
+            answer = (
+                "Hệ thống nhận kết quả tra cứu trùng lặp liên tiếp nên đã dừng lại. "
+                "Nhân viên shop NNT sẽ tiếp nhận và hỗ trợ bạn ngay!"
+            )
+            new_messages.extend(
+                _close_aborted_calls(
+                    tool_calls[idx + 1 :],
+                    "repeated_observation",
+                    "Đã dừng do nhận kết quả giống nhau liên tiếp.",
+                )
+            )
+            new_messages.append({"role": "assistant", "content": answer})
+            return {
+                "messages": new_messages,
+                "tool_history": new_history,
+                "pending_approval": None,
+                "final_answer": answer,
+                "stop_reason": "repeated_observation",
+            }
+
+    return {
+        "messages": new_messages,
+        "tool_history": new_history,
+        "pending_approval": None,
+        "stop_reason": "",
+    }
+
+
+def approval_interrupt_node(state: AgentState) -> dict:
+    """Node 4 (HITL): Đóng băng đồ thị bằng interrupt() để chờ nhân viên duyệt/từ chối."""
+    pending = state.get("pending_approval") or {}
+    review_payload = interrupt(pending)
+
+    if isinstance(review_payload, dict):
+        decision = _normalize_decision(review_payload.get("decision"))
+        reviewer = str(review_payload.get("reviewer") or "staff").strip()
+        note = str(review_payload.get("note") or "").strip()
+    else:
+        decision = _normalize_decision(review_payload)
+        reviewer = "staff"
+        note = ""
+
+    return {
+        "pending_approval": {
+            **pending,
+            "decision": decision,
+            "reviewer": reviewer,
+            "note": note,
+        }
+    }
+
+
+def execute_write_node(state: AgentState) -> dict:
+    """Node 5 (HITL Approved): Chỉ chạy khi nhân viên đã DUYỆT -> ghi vào data/refunds.json."""
+    pending = state.get("pending_approval") or {}
+    tool_name = pending.get("tool", "process_refund")
+    args = pending.get("args") or {}
+    reviewer = pending.get("reviewer", "staff")
+    note = pending.get("note", "")
+
+    saved = _append_refund_record(
+        {
+            "action": tool_name,
+            "order_id": args.get("order_id"),
+            "amount_vnd": args.get("amount_vnd"),
+            "target_variant": args.get("target_variant"),
+            "reason": args.get("reason", ""),
+            "session_id": state.get("session_id", ""),
+            "customer_id": state.get("customer_id"),
+            "status": "approved",
+            "reviewer": reviewer,
+            "reviewer_note": note,
+        }
+    )
+
+    tool_result = {"ok": True, **saved}
+    new_history = [
+        *state.get("tool_history", []),
+        {
+            "step": pending.get("step", state.get("steps", 0)),
+            "tool": tool_name,
+            "args": args,
+            "result": tool_result,
+            "approved": True,
+            "reviewer": reviewer,
+        },
+    ]
+
+    order_id = args.get("order_id", "")
+    if tool_name == "process_refund":
+        amount = args.get("amount_vnd")
+        amount_str = f" ({amount:,}đ)" if isinstance(amount, int) and amount > 0 else ""
+        answer = (
+            f"Yêu cầu hoàn tiền cho đơn {order_id}{amount_str} đã được nhân viên {reviewer} phê duyệt "
+            f"(mã giao dịch: {saved['refund_id']}). Khoản hoàn tiền sẽ được xử lý trong 3–5 ngày làm việc ạ!"
+        )
+    else:
+        variant = args.get("target_variant")
+        variant_str = f" sang '{variant}'" if variant else ""
+        answer = (
+            f"Yêu cầu đổi trả đơn {order_id}{variant_str} đã được nhân viên {reviewer} phê duyệt "
+            f"(mã hồ sơ: {saved['refund_id']}). Shop NNT sẽ liên hệ hướng dẫn bạn gửi đổi sản phẩm ngay nhé!"
+        )
+
+    return {
+        "messages": [
+            {
+                "role": "tool",
+                "tool_call_id": pending.get("tool_call_id", "call_hitl"),
+                "content": json.dumps(tool_result, ensure_ascii=False),
+            },
+            {"role": "assistant", "content": answer},
+        ],
+        "tool_history": new_history,
+        "pending_approval": None,
+        "approved_refund": True,
+        "final_answer": answer,
+        "stop_reason": "completed",
+    }
+
+
+def reject_write_node(state: AgentState) -> dict:
+    """Node 6 (HITL Rejected): Nhân viên TỪ CHỐI -> tuyệt đối KHÔNG ghi vào data/refunds.json."""
+    pending = state.get("pending_approval") or {}
+    tool_name = pending.get("tool", "process_refund")
+    args = pending.get("args") or {}
+    reviewer = pending.get("reviewer", "staff")
+    note = pending.get("note", "")
+
+    tool_result = {
+        "ok": False,
+        "status": "rejected",
+        "error": "rejected_by_reviewer",
+        "reviewer": reviewer,
+        "note": note,
+        "hint": "Nhân viên kiểm duyệt đã từ chối yêu cầu hoàn tiền/đổi trả này.",
+    }
+    new_history = [
+        *state.get("tool_history", []),
+        {
+            "step": pending.get("step", state.get("steps", 0)),
+            "tool": tool_name,
+            "args": args,
+            "result": tool_result,
+            "approved": False,
+            "reviewer": reviewer,
+        },
+    ]
+
+    action_label = "hoàn tiền" if tool_name == "process_refund" else "đổi trả"
+    order_id = args.get("order_id", "")
+    note_str = f" với lý do: {note}" if note else ""
+    answer = (
+        f"Rất tiếc, yêu cầu {action_label} cho đơn {order_id} chưa được nhân viên ({reviewer}) phê duyệt"
+        f"{note_str}. Hệ thống không thực hiện ghi nhận giao dịch nào. "
+        "Nếu cần hỗ trợ thêm, bạn vui lòng nhắn lại để shop tư vấn chi tiết hơn nhé!"
+    )
+
+    return {
+        "messages": [
+            {
+                "role": "tool",
+                "tool_call_id": pending.get("tool_call_id", "call_hitl"),
+                "content": json.dumps(tool_result, ensure_ascii=False),
+            },
+            {"role": "assistant", "content": answer},
+        ],
+        "tool_history": new_history,
+        "pending_approval": None,
+        "approved_refund": False,
+        "final_answer": answer,
+        "stop_reason": "rejected_by_human",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Điều hướng (Conditional Edges), dựng Graph & hàm gọi theo lượt
+# ---------------------------------------------------------------------------
+def _route_after_triage(state: AgentState) -> str:
+    return END if state.get("stop_reason") else "llm_node"
+
+
+def _route_after_llm(state: AgentState) -> str:
+    return END if state.get("stop_reason") else "tool_node"
+
+
+def _route_after_tool(state: AgentState) -> str:
+    reason = state.get("stop_reason", "")
+    if reason == "waiting_approval":
+        return "approval_interrupt_node"
+    if reason:
+        return END
+    return "llm_node"
+
+
+def _route_after_approval(state: AgentState) -> str:
+    decision = (state.get("pending_approval") or {}).get("decision")
+    return "execute_write_node" if decision == "approved" else "reject_write_node"
+
+
+_DEFAULT_CHECKPOINTER: SqliteSaver | None = None
+_DEFAULT_GRAPH = None
+
+
+def _get_default_checkpointer() -> SqliteSaver:
+    """Khởi tạo SqliteSaver mặc định lưu vào data/checkpoints.db (đã nằm trong .gitignore)."""
+    global _DEFAULT_CHECKPOINTER
+    if _DEFAULT_CHECKPOINTER is None:
+        CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(CHECKPOINT_DB_PATH), check_same_thread=False)
+        saver = SqliteSaver(conn)
+        saver.setup()
+        _DEFAULT_CHECKPOINTER = saver
+    return _DEFAULT_CHECKPOINTER
+
+
+def build_agent_graph(checkpointer=None):
+    """Dựng và compile StateGraph hoàn chỉnh cho NNT Helpdesk Agent."""
+    if checkpointer is None:
+        checkpointer = _get_default_checkpointer()
+
+    builder = StateGraph(AgentState)
+    builder.add_node("triage_node", triage_node)
+    builder.add_node("llm_node", llm_node)
+    builder.add_node("tool_node", tool_node)
+    builder.add_node("approval_interrupt_node", approval_interrupt_node)
+    builder.add_node("execute_write_node", execute_write_node)
+    builder.add_node("reject_write_node", reject_write_node)
+
+    builder.add_edge(START, "triage_node")
+    builder.add_conditional_edges("triage_node", _route_after_triage)
+    builder.add_conditional_edges("llm_node", _route_after_llm)
+    builder.add_conditional_edges("tool_node", _route_after_tool)
+    builder.add_conditional_edges("approval_interrupt_node", _route_after_approval)
+    builder.add_edge("execute_write_node", END)
+    builder.add_edge("reject_write_node", END)
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+def _get_default_graph():
+    global _DEFAULT_GRAPH
+    if _DEFAULT_GRAPH is None:
+        _DEFAULT_GRAPH = build_agent_graph()
+    return _DEFAULT_GRAPH
+
+
+def _format_graph_output(raw_state: dict) -> dict:
+    """Chuẩn hóa kết quả trả về của run_turn và resume_approval."""
+    interrupts = raw_state.get("__interrupt__") or []
+    interrupted = len(interrupts) > 0
+    pending = interrupts[0].value if interrupted else raw_state.get("pending_approval")
+    return {
+        "answer": raw_state.get("final_answer", ""),
+        "stop_reason": "waiting_approval" if interrupted else raw_state.get("stop_reason", ""),
+        "interrupted": interrupted,
+        "pending_approval": pending,
+        "steps": raw_state.get("steps", 0),
+        "triage": raw_state.get("triage"),
+        "tool_calls": raw_state.get("tool_history", []),
+        "approved_refund": raw_state.get("approved_refund", False),
+        "customer_id": raw_state.get("customer_id"),
+        "session_id": raw_state.get("session_id", ""),
+    }
+
+
+def run_turn(
+    thread_id: str,
+    user_message: str,
+    customer_id: str | None = None,
+    *,
+    budget: int = 6,
+    fake: bool = False,
+    demo_loop: bool = False,
+    graph=None,
+) -> dict:
+    """Chạy 1 lượt hội thoại trên LangGraph theo thread_id (nhớ ngữ cảnh các lượt trước)."""
+    app = graph if graph is not None else _get_default_graph()
+    config: RunnableConfig = {
+        "configurable": {
+            "thread_id": thread_id,
+            "budget": budget,
+            "fake": fake,
+            "demo_loop": demo_loop,
+        },
+        "recursion_limit": max(25, budget * 4 + 10),
+    }
+
+    existing_values = app.get_state(config).values or {}
+    effective_customer_id = customer_id or existing_values.get("customer_id")
+
+    turn_input: AgentState = {
+        "messages": [{"role": "user", "content": user_message}],
+        "session_id": thread_id,
+        "customer_id": effective_customer_id,
+        "triage": None,
+        "steps": 0,
+        "tool_history": [],
+        "pending_approval": None,
+        "approved_refund": False,
+        "final_answer": "",
+        "stop_reason": "",
+    }
+    raw_state = app.invoke(turn_input, config=config)
+    return _format_graph_output(raw_state)
+
+
+def resume_approval(
+    thread_id: str,
+    decision: str,
+    reviewer: str = "staff",
+    note: str = "",
+    *,
+    budget: int = 6,
+    fake: bool = False,
+    graph=None,
+) -> dict:
+    """Đánh thức đồ thị đang tạm dừng tại interrupt() bằng quyết định của nhân viên duyệt."""
+    app = graph if graph is not None else _get_default_graph()
+    config: RunnableConfig = {
+        "configurable": {
+            "thread_id": thread_id,
+            "budget": budget,
+            "fake": fake,
+        },
+        "recursion_limit": max(25, budget * 4 + 10),
+    }
+    raw_state = app.invoke(
+        Command(
+            resume={
+                "decision": _normalize_decision(decision),
+                "reviewer": reviewer,
+                "note": note,
+            }
+        ),
+        config=config,
+    )
+    return _format_graph_output(raw_state)
