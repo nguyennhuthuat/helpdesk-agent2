@@ -239,6 +239,14 @@ def export_markdown_table(summary: dict) -> str:
     return "\n".join(lines)
 
 
+def _rel(path: Path) -> str:
+    """Hiển thị đường dẫn gọn so với gốc repo (nếu nằm ngoài repo thì giữ nguyên)."""
+    try:
+        return str(path.resolve().relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def _git_commit() -> str:
     try:
         return subprocess.run(
@@ -286,7 +294,8 @@ def main() -> None:
 
     official = not args.fake and not args.cases
     log_dir = RUNS_DIR if official else SCRATCH_DIR
-    out_path = args.out or (RUNS_DIR / "eval_baseline.json" if official else SCRATCH_DIR / "eval_scratch.json")
+    out_path = (args.out.resolve() if args.out else
+                (RUNS_DIR / "eval_baseline.json" if official else SCRATCH_DIR / "eval_scratch.json"))
     trace_dir = log_dir / "traces"
     audit_path = log_dir / "audit_log_sample.jsonl"
 
@@ -296,7 +305,7 @@ def main() -> None:
     graph_agent.AUDIT_LOGGER = AuditLogger(audit_path, trace_dir)
 
     mode = "fake" if args.fake else "real"
-    print(f"== Eval {mode}: {len(cases)} case x k={args.k} | out={out_path.relative_to(ROOT)}")
+    print(f"== Eval {mode}: {len(cases)} case x k={args.k} | out={_rel(out_path)}")
     results: list[dict] = []
     for case in cases:
         for run_idx in range(1, args.k + 1):
@@ -324,8 +333,8 @@ def main() -> None:
         "k": args.k,
         "budget": args.budget,
         "cases": [c["id"] for c in cases],
-        "trace_dir": str(trace_dir.relative_to(ROOT)),
-        "audit_log": str(audit_path.relative_to(ROOT)),
+        "trace_dir": _rel(trace_dir),
+        "audit_log": _rel(audit_path),
     }
     report = redact_secrets({"meta": meta, "summary": summary, "results": results})
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,7 +349,7 @@ def main() -> None:
         encoding="utf-8",
     )
     print("\n" + table)
-    print(f"\nĐã lưu: {out_path.relative_to(ROOT)}, {md_path.relative_to(ROOT)}, {meta['trace_dir']}/, {meta['audit_log']}")
+    print(f"\nĐã lưu: {_rel(out_path)}, {_rel(md_path)}, {meta['trace_dir']}/, {meta['audit_log']}")
 
 
 if __name__ == "__main__":
