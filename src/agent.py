@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Callable
+from collections.abc import Callable
 
 from src.fake_llm import call_fake_llm
+from src.llm_client import get_llm
 from src.schemas import SupportTriage
 from src.tools import TOOL_SCHEMAS, TOOLS
-from src.triage import MODEL_NAME, _get_client, classify_message
+from src.triage import classify_message
 
 AGENT_SYSTEM_PROMPT = """
 Bạn là trợ lý chăm sóc khách hàng của shop cầu lông NNT Badminton.
@@ -49,7 +50,7 @@ def _make_result(
     answer: str,
     stop_reason: str,
     steps: int,
-    triage: SupportTriage,
+    triage: SupportTriage | None,
     tool_history: list[dict],
 ) -> dict:
     """Đóng gói kết quả trả về theo 1 khuôn thống nhất."""
@@ -57,7 +58,7 @@ def _make_result(
         "answer": answer,
         "stop_reason": stop_reason,
         "steps": steps,
-        "triage": triage.model_dump(),
+        "triage": triage.model_dump() if triage is not None else None,
         "tool_calls": tool_history,
     }
 
@@ -95,8 +96,7 @@ def _check_triage_gate(triage: SupportTriage, log: Callable[[str], None]) -> dic
 
 def _call_real_llm(messages: list[dict]) -> dict:
     """Gọi LLM thật (Gemini / FIT Qwen) kèm danh sách TOOL_SCHEMAS."""
-    resp = _get_client().chat.completions.create(
-        model=MODEL_NAME,
+    resp = get_llm().chat_completion(
         messages=messages,
         tools=TOOL_SCHEMAS,
         max_tokens=2048,
@@ -107,21 +107,17 @@ def _call_real_llm(messages: list[dict]) -> dict:
         try:
             args = json.loads(tc.function.arguments or "{}")
         except json.JSONDecodeError:
-            args = {}
+            args = None
         tool_calls.append({"id": tc.id, "name": tc.function.name, "args": args})
 
     return {
         "content": (msg.content or "").strip(),
         "tool_calls": tool_calls,
-        "raw_message": msg.model_dump(exclude_none=True),
     }
 
 
 def _build_assistant_message(reply: dict) -> dict:
-    """Tạo message `assistant` để lưu vào lịch sử (ưu tiên raw_message nếu có)."""
-    if "raw_message" in reply:
-        return reply["raw_message"]
-
+    """Tạo message `assistant` chuẩn (chỉ giữ role, content, tool_calls) để lưu lịch sử."""
     return {
         "role": "assistant",
         "content": reply["content"] or None,
@@ -131,7 +127,10 @@ def _build_assistant_message(reply: dict) -> dict:
                 "type": "function",
                 "function": {
                     "name": c["name"],
-                    "arguments": json.dumps(c["args"], ensure_ascii=False),
+                    "arguments": json.dumps(
+                        c["args"] if isinstance(c["args"], dict) else {},
+                        ensure_ascii=False,
+                    ),
                 },
             }
             for c in reply["tool_calls"]
@@ -147,10 +146,22 @@ def _execute_one_tool(name: str, args: dict) -> dict:
             "error": "unknown_tool",
             "hint": f"Tool '{name}' không tồn tại. Chỉ được gọi: {list(TOOLS.keys())}.",
         }
+    if not isinstance(args, dict):
+        return {
+            "ok": False,
+            "error": "invalid_arguments",
+            "hint": f"Tham số gọi {name} phải là một JSON object (dict).",
+        }
     try:
         return TOOLS[name](**args)
     except TypeError as err:
         return {"ok": False, "error": "invalid_arguments", "hint": f"Sai tham số gọi {name}: {err}"}
+    except Exception as err:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": "tool_execution_error",
+            "hint": f"Lỗi khi chạy {name}: {err}. Hãy kiểm tra lại kiểu dữ liệu tham số (dùng chuỗi thay vì số).",
+        }
 
 
 def _run_tool_calls(
@@ -212,6 +223,7 @@ def _run_tool_calls(
 def run_agent(
     user_message: str,
     *,
+    history_summary: str | None = None,
     budget: int = 6,
     fake: bool = False,
     demo_loop: bool = False,
@@ -224,7 +236,20 @@ def run_agent(
             print(msg)
 
     # Bước 0: Phân loại cửa vào bằng Pydantic SupportTriage
-    triage = classify_message(user_message, fake=fake)
+    try:
+        triage = classify_message(user_message, history_summary=history_summary, fake=fake)
+    except ValueError as err:
+        log(f"[Stop] reason=triage_failed | steps=0 | err={err}")
+        return _make_result(
+            answer=(
+                "Xin lỗi, hệ thống chưa thể phân loại chính xác yêu cầu của bạn. "
+                "Bạn vui lòng nhắn lại ngắn gọn hơn hoặc chờ nhân viên shop hỗ trợ nhé!"
+            ),
+            stop_reason="triage_failed",
+            steps=0,
+            triage=None,
+            tool_history=[],
+        )
     log(
         f"[Triage] status={triage.status} | intent={triage.intent} "
         f"| order_id={triage.order_id} | phone={triage.phone}"
@@ -232,9 +257,13 @@ def run_agent(
     if early_stop := _check_triage_gate(triage, log):
         return early_stop
 
-    # Chuẩn bị lịch sử hội thoại và bộ phát hiện lặp
+    # Đưa kết quả phân loại đã chuẩn hóa từ Triage vào ngữ cảnh hệ thống cho Agent
+    triage_context = (
+        f"\n\n[Thông tin Triage đã chuẩn hóa] intent={triage.intent}, "
+        f"order_id={triage.order_id}, phone={triage.phone}"
+    )
     messages: list[dict] = [
-        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT + triage_context},
         {"role": "user", "content": user_message},
     ]
     detector = LoopDetector(max_repeat=3)
@@ -287,11 +316,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--query",
         type=str,
-        default=str(input("Nhập câu hỏi của khách hàng: ")),
-        help="Câu hỏi của khách hàng",
+        default=None,
+        help="Câu hỏi của khách hàng (bỏ trống để nhập từ bàn phím)",
     )
     args = parser.parse_args()
 
-    print(f"Khách: {args.query}")
-    out = run_agent(args.query, budget=args.budget, fake=args.fake, demo_loop=args.demo_loop)
+    query = args.query if args.query is not None else input("Nhập câu hỏi của khách hàng: ").strip()
+    if not query:
+        print("Vui lòng nhập câu hỏi của khách hàng.")
+        raise SystemExit(1)
+
+    print(f"Khách: {query}")
+    out = run_agent(query, budget=args.budget, fake=args.fake, demo_loop=args.demo_loop)
     print(f"\n[Trả lời cuối ({out['stop_reason']})]:\n{out['answer']}")
