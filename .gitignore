@@ -16,4 +16,5 @@ data/*.db-shm
 data/*.db-wal
 data/memory/*.json
 logs/*.jsonl
+logs/traces/
 .chroma/
