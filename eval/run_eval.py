@@ -5,21 +5,28 @@ Lệnh chạy: uv run python -m eval.run_eval --k 3 --out runs/eval_baseline.jso
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from langgraph.checkpoint.memory import MemorySaver
 
 from src import graph_agent, memory_store, tools
+from src.audit import AuditLogger, redact_secrets
 from src.graph_agent import build_agent_graph, resume_approval, run_turn
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES_PATH = ROOT / "eval" / "cases.json"
+RUNS_DIR = ROOT / "runs"
+# Chạy thử (--fake hoặc --cases) ghi vào runs/scratch/ (đã .gitignore) để không đè kết quả chính thức
+SCRATCH_DIR = RUNS_DIR / "scratch"
 
 # Sandbox: thư mục tạm chứa refunds/tickets/memory riêng cho eval, KHÔNG đụng vào data/ thật
 SANDBOX_DIR = Path(tempfile.gettempdir()) / "nnt_eval_sandbox"
@@ -230,3 +237,111 @@ def export_markdown_table(summary: dict) -> str:
         f"- **Lượt lỗi hệ thống (exception):** {summary['errors']} | **Độ trễ TB:** {summary['avg_latency_s']}s/lượt",
     ]
     return "\n".join(lines)
+
+
+def _git_commit() -> str:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def _model_name(fake: bool) -> str:
+    if fake:
+        return "fake_llm (offline)"
+    try:
+        return graph_agent.get_llm().model
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Eval Runner NNT Helpdesk: chạy cases.json k lần và chấm tự động.")
+    parser.add_argument("--k", type=int, default=3, help="Số lượt chạy lặp mỗi case (đề bài yêu cầu k >= 3).")
+    parser.add_argument("--out", type=Path, default=None, help="File JSON kết quả (mặc định runs/eval_baseline.json).")
+    parser.add_argument("--fake", action="store_true", help="Dùng model giả lập offline để thử runner (không tốn API).")
+    parser.add_argument("--cases", default="", help="Chỉ chạy một số case, ví dụ C05,C06.")
+    parser.add_argument("--budget", type=int, default=6, help="Giới hạn số bước LLM mỗi lượt.")
+    parser.add_argument("--delay", type=float, default=0.0, help="Nghỉ (giây) giữa các lượt để tránh chạm rate limit.")
+    parser.add_argument("--retries", type=int, default=1, help="Số lần chạy lại 1 lượt nếu gặp lỗi hệ thống (vd 429).")
+    parser.add_argument("--retry-wait", type=float, default=20.0, help="Nghỉ (giây) trước khi chạy lại lượt lỗi.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    if args.k < 1:
+        raise SystemExit("--k phải >= 1")
+    if args.k < 3:
+        print(f"[Cảnh báo] Đề bài yêu cầu k >= 3, đang chạy k={args.k}.")
+
+    cases = load_cases()
+    if args.cases:
+        wanted = {c.strip().upper() for c in args.cases.split(",") if c.strip()}
+        cases = [c for c in cases if c["id"].upper() in wanted]
+        if not cases:
+            raise SystemExit(f"Không có case nào khớp --cases {args.cases}")
+
+    official = not args.fake and not args.cases
+    log_dir = RUNS_DIR if official else SCRATCH_DIR
+    out_path = args.out or (RUNS_DIR / "eval_baseline.json" if official else SCRATCH_DIR / "eval_scratch.json")
+    trace_dir = log_dir / "traces"
+    audit_path = log_dir / "audit_log_sample.jsonl"
+
+    # Dọn trace/audit cũ để file trong runs/ khớp đúng lần chạy này
+    shutil.rmtree(trace_dir, ignore_errors=True)
+    audit_path.unlink(missing_ok=True)
+    graph_agent.AUDIT_LOGGER = AuditLogger(audit_path, trace_dir)
+
+    mode = "fake" if args.fake else "real"
+    print(f"== Eval {mode}: {len(cases)} case x k={args.k} | out={out_path.relative_to(ROOT)}")
+    results: list[dict] = []
+    for case in cases:
+        for run_idx in range(1, args.k + 1):
+            for attempt in range(args.retries + 1):
+                result = evaluate_single_case(case, run_idx, fake=args.fake, budget=args.budget)
+                if result["error"] is None or attempt == args.retries:
+                    break
+                print(f"   [{case['id']} r{run_idx}] lỗi: {result['error'][:120]} -> chờ {args.retry_wait}s chạy lại")
+                time.sleep(args.retry_wait)
+            result["attempts"] = attempt + 1
+            results.append(result)
+            status = "PASS" if result["passed"] else f"FAIL {result['failed_checks']}"
+            print(f"[{case['id']} r{run_idx}/{args.k}] {status} | stop={result['stop_reason']} | {result['latency_s']}s")
+            if args.delay:
+                time.sleep(args.delay)
+    shutil.rmtree(SANDBOX_DIR, ignore_errors=True)
+
+    summary = compute_summary(results, args.k)
+    table = export_markdown_table(summary)
+    meta = {
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "mode": mode,
+        "model": _model_name(args.fake),
+        "git_commit": _git_commit(),
+        "k": args.k,
+        "budget": args.budget,
+        "cases": [c["id"] for c in cases],
+        "trace_dir": str(trace_dir.relative_to(ROOT)),
+        "audit_log": str(audit_path.relative_to(ROOT)),
+    }
+    report = redact_secrets({"meta": meta, "summary": summary, "results": results})
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path = out_path.with_suffix(".md")
+    md_path.write_text(
+        redact_secrets(
+            f"# Kết quả Eval `{out_path.name}`\n\n"
+            f"- Chế độ: **{mode}** | Model: `{meta['model']}` | Commit: `{meta['git_commit']}` "
+            f"| Thời điểm: {meta['created_at']}\n\n{table}\n"
+        ),
+        encoding="utf-8",
+    )
+    print("\n" + table)
+    print(f"\nĐã lưu: {out_path.relative_to(ROOT)}, {md_path.relative_to(ROOT)}, {meta['trace_dir']}/, {meta['audit_log']}")
+
+
+if __name__ == "__main__":
+    main()
