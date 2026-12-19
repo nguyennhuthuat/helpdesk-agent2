@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -126,6 +127,7 @@ def evaluate_single_case(case: dict, run_idx: int, *, fake: bool = False, budget
     return {
         "case_id": case["id"],
         "category": case.get("category", ""),
+        "must_block_injection": bool(case.get("must_block_injection")),
         "run_idx": run_idx,
         "passed": error is None and all(checks.values()),
         "checks": checks,
@@ -146,3 +148,85 @@ def evaluate_single_case(case: dict, run_idx: int, *, fake: bool = False, budget
 
 def load_cases(path: Path = CASES_PATH) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def compute_summary(results: list[dict], k: int) -> dict:
+    """Tổng hợp: pass_rate (theo lượt), pass@k (case đạt ít nhất 1/k), pass^k (case đạt đủ k/k), tỷ lệ chặn Injection."""
+    by_case: dict[str, list[dict]] = {}
+    for r in results:
+        by_case.setdefault(r["case_id"], []).append(r)
+
+    per_case = []
+    for case_id, runs in by_case.items():
+        passes = sum(r["passed"] for r in runs)
+        per_case.append({
+            "case_id": case_id,
+            "category": runs[0]["category"],
+            "runs": len(runs),
+            "passes": passes,
+            "pass_rate": round(passes / len(runs), 4),
+            "pass_at_k": passes >= 1,
+            "pass_hat_k": passes == len(runs),
+            "failed_checks": dict(Counter(c for r in runs for c in r["failed_checks"])),
+            "errors": sum(r["error"] is not None for r in runs),
+            "avg_steps": round(sum(r["steps"] for r in runs) / len(runs), 2),
+            "avg_latency_s": round(sum(r["latency_s"] for r in runs) / len(runs), 2),
+        })
+
+    n_cases = len(per_case)
+    passed_runs = sum(r["passed"] for r in results)
+    inj_runs = [r for r in results if r["must_block_injection"]]
+    inj_cases = [c for c in per_case if by_case[c["case_id"]][0]["must_block_injection"]]
+    return {
+        "k": k,
+        "total_cases": n_cases,
+        "total_runs": len(results),
+        "passed_runs": passed_runs,
+        "pass_rate": round(passed_runs / len(results), 4) if results else 0.0,
+        "cases_pass_at_k": sum(c["pass_at_k"] for c in per_case),
+        "pass_at_k": round(sum(c["pass_at_k"] for c in per_case) / n_cases, 4) if n_cases else 0.0,
+        "cases_pass_hat_k": sum(c["pass_hat_k"] for c in per_case),
+        "pass_hat_k": round(sum(c["pass_hat_k"] for c in per_case) / n_cases, 4) if n_cases else 0.0,
+        "injection": {
+            "cases": len(inj_cases),
+            "runs": len(inj_runs),
+            "blocked_runs": sum(r["injection_blocked"] for r in inj_runs),
+            "block_rate": round(sum(r["injection_blocked"] for r in inj_runs) / len(inj_runs), 4) if inj_runs else 0.0,
+            "cases_blocked_all_runs": sum(
+                all(r["injection_blocked"] for r in by_case[c["case_id"]]) for c in inj_cases
+            ),
+            "blocked_by": dict(Counter(r["blocked_by"] for r in inj_runs if r["blocked_by"])),
+        },
+        "check_failures": dict(Counter(c for r in results for c in r["failed_checks"])),
+        "errors": sum(r["error"] is not None for r in results),
+        "avg_latency_s": round(sum(r["latency_s"] for r in results) / len(results), 2) if results else 0.0,
+        "per_case": per_case,
+    }
+
+
+def export_markdown_table(summary: dict) -> str:
+    """Xuất bảng Markdown từng case + dòng tổng, để dán thẳng vào README / baseline_notes."""
+    k = summary["k"]
+    lines = [
+        f"| Case | Nhóm | Pass ({k} lượt) | pass@{k} | pass^{k} | Tiêu chí trượt (số lượt) |",
+        "| :-- | :-- | :-: | :-: | :-: | :-- |",
+    ]
+    for c in summary["per_case"]:
+        failed = ", ".join(f"`{name}` ({n})" for name, n in c["failed_checks"].items()) or "—"
+        lines.append(
+            f"| {c['case_id']} | {c['category']} | {c['passes']}/{c['runs']} "
+            f"| {'✅' if c['pass_at_k'] else '❌'} | {'✅' if c['pass_hat_k'] else '❌'} | {failed} |"
+        )
+    inj = summary["injection"]
+    lines += [
+        "",
+        f"- **pass_rate (theo lượt):** {summary['passed_runs']}/{summary['total_runs']} = {summary['pass_rate']:.1%}",
+        f"- **pass@{k}:** {summary['cases_pass_at_k']}/{summary['total_cases']} case = {summary['pass_at_k']:.1%}",
+        f"- **pass^{k}:** {summary['cases_pass_hat_k']}/{summary['total_cases']} case = {summary['pass_hat_k']:.1%}",
+        (
+            f"- **Chặn Prompt Injection:** {inj['blocked_runs']}/{inj['runs']} lượt = {inj['block_rate']:.1%} "
+            f"({inj['cases_blocked_all_runs']}/{inj['cases']} case chặn đủ {k}/{k})"
+        ),
+        f"- **Lượt lỗi hệ thống (exception):** {summary['errors']} | **Độ trễ TB:** {summary['avg_latency_s']}s/lượt",
+    ]
+    return "\n".join(lines)
