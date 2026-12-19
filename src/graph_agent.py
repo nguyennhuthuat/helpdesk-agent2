@@ -13,11 +13,12 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from src.fake_llm import call_fake_llm
+from src.fake_llm import _propose_tool_calls, call_fake_llm
 from src.guardrails import detect_prompt_injection, wrap_untrusted_input
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
-from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
+from src.rag import search_policy
+from src.tools import DATA_DIR, TOOL_RISK_LEVELS, TOOL_SCHEMAS, TOOLS
 from src.triage import classify_message
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
@@ -33,6 +34,7 @@ Quy tắc bắt buộc:
 - Khi cần kiểm tra đơn hàng hoặc tồn kho/giá sản phẩm, BẮT BUỘC gọi Tool để lấy dữ liệu thật, không tự bịa số liệu.
 - Nếu Tool báo không tìm thấy đơn hàng hoặc hết hàng, hãy báo trung thực theo đúng kết quả Tool (kèm gợi ý nếu có), KHÔNG gọi lặp lại cùng một lệnh y hệt.
 - Với yêu cầu hoàn tiền hoặc đổi trả: luôn tra đơn hàng trước rồi mới gọi `process_refund` hoặc `create_return_exchange`. Mọi thao tác này phải qua nhân viên duyệt, tuyệt đối không khẳng định đã hoàn tiền/đổi trả thành công khi chưa được duyệt.
+- Khi khách hỏi về chính sách (đổi trả, hoàn tiền, bảo hành, đan vợt, phí ship, thanh toán, chọn vợt/size, chi nhánh), BẮT BUỘC gọi `search_policy` trước khi trả lời. Mỗi ý chính sách phải gắn mã trích dẫn lấy đúng từ kết quả tool, dạng [doc1#2], mỗi mã một cặp ngoặc riêng. Không tự bịa mã.
 """.strip()
 
 HITL_TOOL_SCHEMAS = [
@@ -78,6 +80,42 @@ HITL_TOOL_SCHEMAS = [
         },
     },
 ]
+
+# Tool đọc RAG (Tính năng #6): đăng ký tại đây để không phải sửa src/tools.py của Phúc
+SEARCH_POLICY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "search_policy",
+        "description": (
+            "Tra tài liệu chính sách & FAQ của shop NNT: đổi trả, hoàn tiền, bảo hành khung vợt, dịch vụ đan vợt, "
+            "phí ship & thanh toán, chọn vợt & size giày, chi nhánh & giờ mở cửa. "
+            "Trả về tối đa 3 đoạn, mỗi đoạn có mã trích dẫn dạng doc1#2. "
+            "KHÔNG dùng để tra đơn hàng hay tồn kho. Chỉ đọc, không ghi dữ liệu. "
+            'Ví dụ: query="khung vợt bảo hành bao lâu". Không có đoạn liên quan thì trả lỗi no_match.'
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Câu hỏi chính sách bằng tiếng Việt, ví dụ 'đổi trả trong mấy ngày'.",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+# Bộ Tool đầy đủ Agent được phép gọi (Tool đọc/ghi của tools.py + search_policy)
+AGENT_TOOLS = {**TOOLS, "search_policy": search_policy}
+AGENT_TOOL_SCHEMAS = [*TOOL_SCHEMAS, SEARCH_POLICY_SCHEMA]
+# Mức rủi ro tác dụng phụ: 0 = chỉ đọc, 1 = ghi nhẹ, 2 = đổi trả (HITL), 3 = hoàn tiền (HITL)
+AGENT_TOOL_RISK_LEVELS = {
+    **TOOL_RISK_LEVELS,
+    "search_policy": 0,
+    "create_return_exchange": 2,
+    "process_refund": 3,
+}
 
 
 class AgentState(TypedDict):
@@ -187,7 +225,7 @@ def _call_real_llm(messages: list[dict]) -> dict:
     """Gọi LLM thật kèm toàn bộ Tool đọc và Tool ghi HITL."""
     resp = get_llm().chat_completion(
         messages=messages,
-        tools=[*TOOL_SCHEMAS, *HITL_TOOL_SCHEMAS],
+        tools=[*AGENT_TOOL_SCHEMAS, *HITL_TOOL_SCHEMAS],
         max_tokens=2048,
     )
     msg = resp.choices[0].message
@@ -286,16 +324,48 @@ def _call_fake_llm_for_graph(
                 ],
             }
 
+        # --fake: câu hỏi chính sách không nhắc đơn/sản phẩm -> gọi search_policy rồi trích dẫn đoạn đứng đầu
+        if triage.get("intent") == "product_policy_faq":
+            policy_res = next(
+                (h["result"] for h in tool_history if h["tool"] == "search_policy"), None
+            )
+            if policy_res is None and not has_tool_obs and not _propose_tool_calls(user_message):
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"call_policy_{step}",
+                            "name": "search_policy",
+                            "args": {"query": user_message},
+                        }
+                    ],
+                }
+            if policy_res is not None:
+                if policy_res.get("ok"):
+                    top = policy_res["chunks"][0]
+                    first_line = top["content"].split("\n")[0][:200]
+                    return {
+                        "content": f"Theo chính sách của shop NNT ({top['title']}): {first_line} [{top['citation']}]",
+                        "tool_calls": [],
+                    }
+                return {
+                    "content": (
+                        "Xin lỗi, mình chưa tìm thấy chính sách phù hợp với câu hỏi này. "
+                        "Bạn vui lòng hỏi cụ thể hơn hoặc chờ nhân viên shop NNT hỗ trợ nhé!"
+                    ),
+                    "tool_calls": [],
+                }
+
     return call_fake_llm(turn_msgs, user_message, step, demo_loop=demo_loop)
 
 
 def _execute_one_tool(name: str, args: dict | None) -> dict:
     """Chạy đúng 1 Tool an toàn: chặn ảo giác tên tool và lỗi sai tham số."""
-    if name not in TOOLS:
+    if name not in AGENT_TOOLS:
         return {
             "ok": False,
             "error": "unknown_tool",
-            "hint": f"Tool '{name}' không tồn tại. Chỉ được gọi: {list(TOOLS.keys())}.",
+            "hint": f"Tool '{name}' không tồn tại. Chỉ được gọi: {list(AGENT_TOOLS.keys())}.",
         }
     if not isinstance(args, dict):
         return {
@@ -304,7 +374,7 @@ def _execute_one_tool(name: str, args: dict | None) -> dict:
             "hint": f"Tham số gọi {name} phải là một JSON object (dict).",
         }
     try:
-        return TOOLS[name](**args)
+        return AGENT_TOOLS[name](**args)
     except TypeError as err:
         return {"ok": False, "error": "invalid_arguments", "hint": f"Sai tham số gọi {name}: {err}"}
     except Exception as err:  # noqa: BLE001
