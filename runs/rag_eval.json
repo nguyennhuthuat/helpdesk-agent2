@@ -1,0 +1,112 @@
+{
+  "recall_at_3": 1.0,
+  "hits": 8,
+  "total": 8,
+  "cases": [
+    {
+      "id": "g01",
+      "question": "Mua giày xong bao nhiêu ngày thì được đổi trả?",
+      "expected_citations": [
+        "doc1#1"
+      ],
+      "retrieved": [
+        "doc1#1",
+        "doc1#2",
+        "doc3#3"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g02",
+      "question": "Giày FINAL-SALE có được đổi trả không?",
+      "expected_citations": [
+        "doc1#2"
+      ],
+      "retrieved": [
+        "doc1#2",
+        "doc3#3",
+        "doc1#1"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g03",
+      "question": "Vợt đã đan cước rồi có bảo hành khung nếu bị nứt không?",
+      "expected_citations": [
+        "doc2#1",
+        "doc2#2"
+      ],
+      "retrieved": [
+        "doc2#2",
+        "doc2#1",
+        "doc2#3"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g04",
+      "question": "Người mới chơi nên căng vợt bao nhiêu kg?",
+      "expected_citations": [
+        "doc3#2"
+      ],
+      "retrieved": [
+        "doc3#2",
+        "doc5#1",
+        "doc3#3"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g05",
+      "question": "Đơn hàng bao nhiêu thì được miễn phí vận chuyển nội thành?",
+      "expected_citations": [
+        "doc4#1"
+      ],
+      "retrieved": [
+        "doc4#1",
+        "doc4#3",
+        "doc4#2"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g06",
+      "question": "Shop có cho thanh toán khi nhận hàng không?",
+      "expected_citations": [
+        "doc4#3"
+      ],
+      "retrieved": [
+        "doc4#3",
+        "doc4#2",
+        "doc4#1"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g07",
+      "question": "Vợt 3U hay 4U hợp với người mới tập, lực tay yếu?",
+      "expected_citations": [
+        "doc5#1"
+      ],
+      "retrieved": [
+        "doc5#1",
+        "doc3#2",
+        "doc2#2"
+      ],
+      "hit": true
+    },
+    {
+      "id": "g08",
+      "question": "Chi nhánh mở cửa lúc mấy giờ?",
+      "expected_citations": [
+        "doc6#2"
+      ],
+      "retrieved": [
+        "doc6#2",
+        "doc6#1",
+        "doc6#3"
+      ],
+      "hit": true
+    }
+  ]
+}
