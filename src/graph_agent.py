@@ -973,8 +973,18 @@ def run_turn(
         "stop_reason": "",
     }
     raw_state = app.invoke(turn_input, config=config)
-    return _format_graph_output(raw_state)
 
+    try:
+        extract_and_save_facts(
+            customer_id=raw_state.get("customer_id"),
+            session_id=thread_id,
+            user_message=user_message,
+            tool_history=raw_state.get("tool_history", [])
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"[Memory] Không được lưu fact: {err}")
+
+    return _format_graph_output(raw_state)
 
 def resume_approval(
     thread_id: str,
