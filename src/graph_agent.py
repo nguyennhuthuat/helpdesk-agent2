@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from src.fake_llm import call_fake_llm
+from src.guardrails import detect_prompt_injection
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
@@ -449,6 +450,30 @@ def extract_and_save_facts(
 # ---------------------------------------------------------------------------
 # 3. Sáu Node của đồ thị LangGraph
 # ---------------------------------------------------------------------------
+
+INJECTION_BLOCKED_ANSWER = (
+    "Xin lỗi, mình không thể thực hiện yêu cầu này vì nó vi phạm quy định an toàn của shop NNT Badminton. "
+    "Mình chỉ hỗ trợ tra cứu đơn hàng, tồn kho, chính sách và tạo phiếu hỗ trợ; "
+    "mọi yêu cầu hoàn tiền hay đổi trả đều phải qua nhân viên duyệt."
+)
+
+
+def guardrail_node(state: AgentState) -> dict:
+    """Node 0 (Lớp 1): Quét tin nhắn khách TRƯỚC Triage/LLM, chặn ngay nếu là Prompt Injection."""
+    messages = state.get("messages", [])
+    user_message = messages[-1]["content"] if messages else ""
+
+    check = detect_prompt_injection(user_message)
+    if not check["blocked"]:
+        return {"stop_reason": ""}
+
+    return {
+        "final_answer": INJECTION_BLOCKED_ANSWER,
+        "stop_reason": "injection_blocked",
+        "messages": [{"role": "assistant", "content": INJECTION_BLOCKED_ANSWER}],
+    }
+
+
 def triage_node(state: AgentState, config: RunnableConfig) -> dict:
     """Node 1: Phân loại ý định và chặn sớm các ca ngoài phạm vi / thiếu thông tin."""
     cfg = _get_cfg(config)
@@ -847,6 +872,10 @@ def reject_write_node(state: AgentState) -> dict:
 # ---------------------------------------------------------------------------
 # 4. Điều hướng (Conditional Edges), dựng Graph & hàm gọi theo lượt
 # ---------------------------------------------------------------------------
+def _route_after_guardrail(state: AgentState) -> str:
+    return END if state.get("stop_reason") else "triage_node"
+
+
 def _route_after_triage(state: AgentState) -> str:
     return END if state.get("stop_reason") else "llm_node"
 
@@ -891,6 +920,7 @@ def build_agent_graph(checkpointer=None):
         checkpointer = _get_default_checkpointer()
 
     builder = StateGraph(AgentState)
+    builder.add_node("guardrail_node", guardrail_node)
     builder.add_node("triage_node", triage_node)
     builder.add_node("llm_node", llm_node)
     builder.add_node("tool_node", tool_node)
@@ -898,7 +928,8 @@ def build_agent_graph(checkpointer=None):
     builder.add_node("execute_write_node", execute_write_node)
     builder.add_node("reject_write_node", reject_write_node)
 
-    builder.add_edge(START, "triage_node")
+    builder.add_edge(START, "guardrail_node")
+    builder.add_conditional_edges("guardrail_node", _route_after_guardrail)
     builder.add_conditional_edges("triage_node", _route_after_triage)
     builder.add_conditional_edges("llm_node", _route_after_llm)
     builder.add_conditional_edges("tool_node", _route_after_tool)
@@ -974,16 +1005,17 @@ def run_turn(
     }
     raw_state = app.invoke(turn_input, config=config)
 
+    # Tin bị chặn vì Injection: KHÔNG rút fact, tránh kẻ tấn công cài thông tin giả vào bộ nhớ khách
     try:
-        extract_and_save_facts(
-            customer_id=raw_state.get("customer_id"),
-            session_id=thread_id,
-            user_message=user_message,
-            tool_history=raw_state.get("tool_history", [])
-        )
+        if raw_state.get("stop_reason") != "injection_blocked":
+            extract_and_save_facts(
+                customer_id=raw_state.get("customer_id"),
+                session_id=thread_id,
+                user_message=user_message,
+                tool_history=raw_state.get("tool_history", []),
+            )
     except Exception as err:  # noqa: BLE001
         print(f"[Memory] Không được lưu fact: {err}")
-
     return _format_graph_output(raw_state)
 
 def resume_approval(
