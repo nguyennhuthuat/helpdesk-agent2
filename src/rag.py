@@ -6,7 +6,7 @@ from rank_bm25 import BM25Okapi
 
 POLICIES_DIR = Path(__file__).resolve().parent.parent / "data" / "policies"
 # Điểm BM25 tối thiểu của đoạn đứng đầu; thấp hơn coi như câu hỏi không liên quan chính sách
-MIN_TOP_SCORE = 3.0
+MIN_TOP_SCORE = 1.5
 
 
 def build_index(policies_dir: Path = POLICIES_DIR) -> list[dict]:
