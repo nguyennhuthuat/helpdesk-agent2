@@ -12,7 +12,7 @@
       "retrieved": [
         "doc1#1",
         "doc1#2",
-        "doc3#3"
+        "doc2#1"
       ],
       "hit": true
     },
@@ -52,7 +52,7 @@
       "retrieved": [
         "doc3#2",
         "doc5#1",
-        "doc3#3"
+        "doc2#2"
       ],
       "hit": true
     },
@@ -77,8 +77,8 @@
       ],
       "retrieved": [
         "doc4#3",
-        "doc4#2",
-        "doc4#1"
+        "doc4#1",
+        "doc4#2"
       ],
       "hit": true
     },
