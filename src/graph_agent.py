@@ -15,7 +15,7 @@ from langgraph.types import Command, interrupt
 
 from src.fake_llm import call_fake_llm
 from src.llm_client import get_llm
-from src.memory_store import save_fact
+from src.memory_store import format_facts_for_prompt, save_fact
 from src.tools import DATA_DIR, TOOL_SCHEMAS, TOOLS
 from src.triage import classify_message
 
@@ -547,7 +547,13 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
         skill_text = load_skill("return_refund")
         if skill_text:
             system_parts.append(f"[Quy trình bắt buộc - SKILL return_refund]\n{skill_text}")
-
+    memory_block = format_facts_for_prompt(state.get("customer_id") or "")
+    if memory_block:
+        system_parts.append(
+            f"{memory_block}\n"
+            "Hãy dùng các thông tin đã nhớ ở trên (size giày, mức căng...) khi tư vấn, "
+            "KHÔNG hỏi lại khách những gì đã biết."
+        )
     full_messages = [
         {"role": "system", "content": "\n\n".join(system_parts)},
         *state.get("messages", []),
