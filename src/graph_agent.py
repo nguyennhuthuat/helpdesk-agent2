@@ -561,7 +561,14 @@ def extract_and_save_facts(
 AUDIT_LOGGER = AuditLogger()
 
 
-def _audit_tool(state: AgentState, name: str, args: dict | None, ok: bool, approved: bool | None = None) -> None:
+def _audit_tool(
+    state: AgentState,
+    name: str,
+    args: dict | None,
+    ok: bool,
+    approved: bool | None = None,
+    status: str | None = None,
+) -> None:
     """Ghi 1 dòng audit cho 1 lời gọi Tool; lỗi ghi log KHÔNG được làm sập lượt chat."""
     try:
         AUDIT_LOGGER.log_tool_call(
@@ -572,6 +579,7 @@ def _audit_tool(state: AgentState, name: str, args: dict | None, ok: bool, appro
             args=args if isinstance(args, dict) else None,
             ok=ok,
             approved=approved,
+            status=status,
         )
     except Exception as err:  # noqa: BLE001
         print(f"[Audit] Không ghi được audit log: {err}")
@@ -1019,6 +1027,8 @@ def tool_node(state: AgentState) -> dict:
                 )
                 continue
 
+            # Ghi audit NGAY khi yêu cầu Tool rủi ro cao, trước khi dừng chờ interrupt()
+            _audit_tool(state, name, args, ok=True, approved=None, status="pending_approval")
             _trace(state.get("run_id", ""), "approval_requested", {"tool": name, "args": args})
             new_messages.extend(
                 _close_aborted_calls(
@@ -1150,7 +1160,7 @@ def execute_write_node(state: AgentState) -> dict:
     )
 
     tool_result = {"ok": True, **saved}
-    _audit_tool(state, tool_name, args, ok=True, approved=True)
+    _audit_tool(state, tool_name, args, ok=True, approved=True, status="approved")
     new_history = [
         *state.get("tool_history", []),
         {
@@ -1212,7 +1222,7 @@ def reject_write_node(state: AgentState) -> dict:
         "note": note,
         "hint": "Nhân viên kiểm duyệt đã từ chối yêu cầu hoàn tiền/đổi trả này.",
     }
-    _audit_tool(state, tool_name, args, ok=False, approved=False)
+    _audit_tool(state, tool_name, args, ok=False, approved=False, status="rejected")
     new_history = [
         *state.get("tool_history", []),
         {
