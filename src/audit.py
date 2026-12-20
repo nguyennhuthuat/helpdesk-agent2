@@ -107,8 +107,12 @@ class AuditLogger:
         ok: bool,
         transport: str = "local",
         approved: bool | None = None,
+        status: str | None = None,
     ) -> dict[str, Any]:
-        """Ghi 1 dòng audit cho mỗi lần gọi Tool vào audit_log.jsonl."""
+        """Ghi 1 dòng audit cho mỗi lần gọi Tool vào audit_log.jsonl.
+
+        `status` (tùy chọn) đánh dấu vòng đời Tool rủi ro cao: pending_approval / approved / rejected.
+        """
         record = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "run_id": (run_id or "").strip() or "unknown",
@@ -120,6 +124,8 @@ class AuditLogger:
             "transport": (transport or "").strip() or "local",
             "approved": approved,
         }
+        if status is not None and status.strip():
+            record["status"] = status.strip()
 
         return self._append_jsonl(self.audit_path, record)
 
