@@ -55,7 +55,8 @@ def create_handoff(
 
     KHÔNG tự giải quyết sự cố, KHÔNG hoàn tiền: chỉ ghi hồ sơ để người tiếp nhận.
     """
-    phone = (customer_phone or "").strip() or None
+    # Bỏ khoảng trắng giống src/tools.py; SĐT sai định dạng vẫn để Pydantic từ chối
+    phone = (customer_phone or "").strip().replace(" ", "") or None
     if reason not in HANDOFF_REASONS:
         return _err(
             "invalid_reason", f"reason phải là một trong: {', '.join(HANDOFF_REASONS)}."
@@ -76,7 +77,16 @@ def create_handoff(
         )
     now = datetime.now()
     prefix = f"HO-{now.strftime('%Y%m%d')}-"
-    n = sum(1 for r in records if r["handoff_id"].startswith(prefix)) + 1
+    # max + 1 (không dùng đếm) để không trùng mã nếu có dòng bị xóa
+    suffixes = [
+        int(hid[len(prefix) :])
+        for r in records
+        if isinstance(r, dict)
+        and isinstance(hid := r.get("handoff_id", ""), str)
+        and hid.startswith(prefix)
+        and hid[len(prefix) :].isdigit()
+    ]
+    n = max(suffixes, default=0) + 1
 
     try:
         record = HandoffRecord(
@@ -95,6 +105,7 @@ def create_handoff(
         return _err("invalid_param", f"Tham số '{field}' không hợp lệ: {first['msg']}")
 
     records.append(record.model_dump())
+    HANDOFFS_FILE.parent.mkdir(parents=True, exist_ok=True)
     HANDOFFS_FILE.write_text(
         json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -129,14 +140,21 @@ DONE_RE = re.compile(
     r"|\b(hoan tien|doi tra|doi hang)\s+(xong|thanh cong)\b"
     r"|\btien da\s+(ve|duoc chuyen|chuyen)\b"
 )
-NEGATION_RE = re.compile(r"(khong bao gio|khong|chua|tu choi)\W+(\w+\W+)?$")
+# Từ phủ định cách cụm hứa tối đa 4 từ, xét trong cùng mệnh đề
+# ('không đủ điều kiện để được đổi trả', 'không áp dụng hỗ trợ đổi trả').
+NEGATION_RE = re.compile(r"\b(khong bao gio|khong|chua|tu choi)\b(?:\s+\S+){0,4}\s*$")
+CLAUSE_BREAK_RE = re.compile(r"[,.;:!?\n]")
 
 
 def _positive_matches(pattern: re.Pattern, text: str) -> list[str]:
-    """Các cụm khớp mà phía trước KHÔNG có từ phủ định ('không hỗ trợ đổi trả' bị bỏ qua)."""
+    """Các cụm khớp mà phía trước KHÔNG có từ phủ định ('không hỗ trợ đổi trả' bị bỏ qua).
+
+    Chỉ xét phần đứng trước cụm khớp trong cùng mệnh đề, để câu kiểu
+    'Bạn không cần lo, shop sẽ hỗ trợ đổi size' vẫn bị bắt.
+    """
     hits = []
     for m in pattern.finditer(text):
-        before = text[max(0, m.start() - 30) : m.start()]
+        before = CLAUSE_BREAK_RE.split(text[: m.start()])[-1]
         if not NEGATION_RE.search(before):
             hits.append(m.group(0))
     return hits
@@ -167,6 +185,11 @@ def check_policy_violations(
         if order.get("custom_strung") and promises:
             violations.append(
                 f"{oid} là vợt đã đan cước theo yêu cầu (không đổi trả) nhưng bản nháp hứa: '{promises[0]}'"
+            )
+        # 'is False' (không phải 'not'): đơn chưa giao không có khóa này -> bỏ qua
+        if order.get("return_window_ok") is False and promises:
+            violations.append(
+                f"{oid} đã quá hạn đổi trả 7 ngày nhưng bản nháp hứa: '{promises[0]}'"
             )
 
     done = _positive_matches(DONE_RE, text)
@@ -210,6 +233,22 @@ if __name__ == "__main__":
         }
     ]
 
+    history_1016 = [
+        {
+            "step": 1,
+            "tool": "get_order_status",
+            "args": {"order_id": "NNT1016"},
+            "result": {
+                "ok": True,
+                "order_id": "NNT1016",
+                "status": "da_giao",
+                "days_since_delivery": 20,
+                "return_window_ok": False,
+                "warranty_window_ok": True,
+            },
+        }
+    ]
+
     print("== 1. Tạo hồ sơ bàn giao hợp lệ")
     res = create_handoff(
         "sess-demo",
@@ -221,6 +260,20 @@ if __name__ == "__main__":
     print(res)
     assert res["ok"] and res["handoff_id"].startswith("HO-")
     print(HANDOFFS_FILE.read_text(encoding="utf-8"))
+
+    print("== 1b. SĐT có khoảng trắng được chuẩn hóa; mã = max + 1 dù có dòng bị xóa")
+    res2 = create_handoff(
+        "sess-demo", "090 000 1023", "customer_request", "Khách xin gặp nhân viên.", []
+    )
+    print(res2)
+    assert res2["ok"]
+    saved = json.loads(HANDOFFS_FILE.read_text(encoding="utf-8"))
+    assert saved[-1]["customer_phone"] == "0900001023"
+    # Xóa hồ sơ đầu (-001), còn -002 -> hồ sơ mới phải là -003, không trùng -002
+    HANDOFFS_FILE.write_text(json.dumps(saved[1:]), encoding="utf-8")
+    res3 = create_handoff("sess-demo", None, "other", "Tóm tắt đủ dài để hợp lệ.", [])
+    print(res3)
+    assert res3["handoff_id"].endswith("-003")
 
     print("== 2. Tham số sai")
     for args in [
@@ -250,6 +303,27 @@ if __name__ == "__main__":
     print(v)
     assert v
 
+    print("== 4b. Bắt nháp sai: phủ định nằm ở mệnh đề/câu khác")
+    for draft, hist in [
+        ("Đơn này không có vấn đề gì. Shop đã hoàn tiền xong cho bạn!", history_1023),
+        (
+            "Bạn không cần lo lắng, shop sẽ hỗ trợ đổi size cho đơn NNT1027!",
+            history_1027,
+        ),
+    ]:
+        v = check_policy_violations(draft, hist, approved_refund=False)
+        print(v, "<-", draft)
+        assert v
+
+    print("== 4c. Bắt nháp sai: NNT1016 quá hạn 7 ngày mà hứa hoàn tiền")
+    v = check_policy_violations(
+        "Shop sẽ hoàn tiền cho đơn NNT1016 của bạn nhé!",
+        history_1016,
+        approved_refund=False,
+    )
+    print(v)
+    assert any("quá hạn đổi trả" in x for x in v)
+
     print("== 5. Nháp đúng không bị bắt nhầm")
     good = [
         (
@@ -263,6 +337,24 @@ if __name__ == "__main__":
             False,
         ),
         ("Shop đã hoàn tiền 650.000đ cho đơn NNT1023.", history_1023, True),
+        (
+            "Đơn NNT1027 không đủ điều kiện để được đổi trả [doc1#2].",
+            history_1027,
+            False,
+        ),
+        (
+            "Shop không áp dụng hỗ trợ đổi trả cho hàng FINAL-SALE [doc1#2].",
+            history_1027,
+            False,
+        ),
+        (
+            (
+                "Đơn NNT1016 đã quá 7 ngày nên không thể đổi trả, nhưng khung vợt vẫn "
+                "được bảo hành 90 ngày [doc1#4]."
+            ),
+            history_1016,
+            False,
+        ),
     ]
     for draft, hist, approved in good:
         v = check_policy_violations(draft, hist, approved)
