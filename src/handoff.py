@@ -68,6 +68,8 @@ def create_handoff(
             else []
         )
     except json.JSONDecodeError:
+        records = None
+    if not isinstance(records, list):
         return _err(
             "storage_error",
             "File handoffs.json bị hỏng, báo kỹ thuật kiểm tra trước khi tạo hồ sơ.",
@@ -118,15 +120,16 @@ def _normalize(text: str) -> str:
 
 # Hứa sẽ đổi trả / hoàn tiền (sai nếu đơn là FINAL-SALE hoặc vợt đan cước)
 PROMISE_RE = re.compile(
-    r"\b(ho tro|chap nhan|dong y|duoc|se|tien hanh|xu ly)\s+(cho ban\s+)?(doi tra|doi hang|tra hang|hoan tien|doi size)\b"
+    r"\b(ho tro|chap nhan|dong y|duoc|se|tien hanh|xu ly)\s+(cho ban\s+)?(doi tra|doi hang|tra hang|hoan tien|tra lai tien|doi size)\b"
     r"|\b(doi tra|hoan tien|doi size|tra hang)\s+(thanh cong|duoc)\b"
 )
 # Khẳng định đã xong (sai nếu nhân viên chưa duyệt)
 DONE_RE = re.compile(
-    r"\bda\s+(duoc\s+)?(hoan tien|hoan lai tien|hoan lai|doi hang|doi size|doi tra)\b(\s+(xong|thanh cong|cho ban))?"
+    r"\bda\s+(duoc\s+)?(hoan tien|hoan lai tien|hoan lai|tra lai tien|doi hang|doi size|doi tra)\b(\s+(xong|thanh cong|cho ban))?"
     r"|\b(hoan tien|doi tra|doi hang)\s+(xong|thanh cong)\b"
+    r"|\btien da\s+(ve|duoc chuyen|chuyen)\b"
 )
-NEGATION_RE = re.compile(r"(khong|chua|tu choi)\W+(\w+\W+)?$")
+NEGATION_RE = re.compile(r"(khong bao gio|khong|chua|tu choi)\W+(\w+\W+)?$")
 
 
 def _positive_matches(pattern: re.Pattern, text: str) -> list[str]:
