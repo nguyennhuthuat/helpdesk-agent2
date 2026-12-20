@@ -196,22 +196,43 @@ def _get_cfg(config: RunnableConfig | None) -> dict:
     return dict(config.get("configurable", {}))
 
 
+def _is_blocked_user_turn(messages: list[dict], idx: int) -> bool:
+    """True nếu tin user ở vị trí idx đã bị guardrail chặn (tin kế tiếp là câu từ chối injection).
+
+    Lưu ý: INJECTION_BLOCKED_ANSWER được định nghĩa phía dưới file, nhưng chỉ được đọc
+    khi hàm chạy (lúc đó module đã load xong) nên không lỗi thứ tự định nghĩa.
+    """
+    if messages[idx].get("role") != "user":
+        return False
+    next_msg = messages[idx + 1] if idx + 1 < len(messages) else {}
+    return (
+        next_msg.get("role") == "assistant"
+        and next_msg.get("content") == INJECTION_BLOCKED_ANSWER
+    )
+
+
 def _build_history_summary(
     messages: list[dict],
     customer_id: str | None = None,
     max_items: int = 6,
 ) -> str | None:
-    """Tóm tắt ngắn các lượt chat trước đó và SĐT khách (nếu có) cho Triage."""
+    """Tóm tắt ngắn các lượt chat trước đó và SĐT khách (nếu có) cho Triage.
+
+    Tin khách đã bị guardrail chặn được thay bằng BLOCKED_PLACEHOLDER để không lọt lại vào Triage.
+    """
     lines: list[str] = []
     if customer_id:
         lines.append(f"Số điện thoại khách hiện tại: {customer_id}")
 
-    prior_turns = [
-        m for m in messages[:-1] if m.get("role") in ("user", "assistant") and m.get("content")
-    ]
-    for msg in prior_turns[-max_items:]:
-        speaker = "Khách" if msg["role"] == "user" else "Trợ lý"
-        lines.append(f"{speaker}: {msg['content']}")
+    prior_turns: list[tuple[str, str]] = []
+    for idx, msg in enumerate(messages[:-1]):
+        if msg.get("role") not in ("user", "assistant") or not msg.get("content"):
+            continue
+        content = BLOCKED_PLACEHOLDER if _is_blocked_user_turn(messages, idx) else msg["content"]
+        prior_turns.append((msg["role"], content))
+    for role, content in prior_turns[-max_items:]:
+        speaker = "Khách" if role == "user" else "Trợ lý"
+        lines.append(f"{speaker}: {content}")
 
     return "\n".join(lines) if lines else None
 
@@ -698,12 +719,7 @@ def _prepare_messages_for_llm(messages: list[dict]) -> list[dict]:
         if msg.get("role") != "user":
             prepared.append(msg)
             continue
-        next_msg = messages[idx + 1] if idx + 1 < len(messages) else {}
-        was_blocked = (
-            next_msg.get("role") == "assistant"
-            and next_msg.get("content") == INJECTION_BLOCKED_ANSWER
-        )
-        if was_blocked:
+        if _is_blocked_user_turn(messages, idx):
             prepared.append({**msg, "content": BLOCKED_PLACEHOLDER})
         else:
             prepared.append({**msg, "content": wrap_untrusted_input(msg.get("content", ""))})
