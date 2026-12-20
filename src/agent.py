@@ -56,6 +56,12 @@ def _print_turn_trace(out: dict) -> None:
         res_str = json.dumps(tc.get("result"), ensure_ascii=False)
         print(f"[Step {tc.get('step')}] Tool: {tc.get('tool')}({args_str})")
         print(f"         Result: {res_str}")
+    cc = out.get("citation_check")
+    if cc:
+        print(
+            f"[Citation] ok={cc['ok']} | found={cc['found_citations']} "
+            f"| invalid={cc['invalid_citations']} | retried={cc['retried']}"
+        )
 
 
 def _prompt_hitl_approval(
