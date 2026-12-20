@@ -31,3 +31,19 @@ class SupportTriage(BaseModel):
                 "phải đặt status='classified' thay vì 'insufficient_data'."
             )
         return self
+
+
+class HandoffRecord(BaseModel):
+    """Hồ sơ bàn giao cho nhân viên thật (T15), lưu trong data/handoffs.json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handoff_id: str = Field(pattern=r"^HO-\d{8}-\d{3}$", description="Mã hồ sơ dạng HO-YYYYMMDD-XXX")
+    session_id: str = Field(min_length=1, description="Phiên chat cần nhân viên tiếp nhận")
+    customer_phone: str | None = Field(default=None, pattern=r"^0\d{9}$", description="SĐT khách, null nếu chưa có")
+    reason: Literal["complaint_escalation", "customer_request", "policy_violation", "budget_exceeded", "tool_error", "other"]
+    summary: str = Field(min_length=10, max_length=500, description="Tóm tắt sự cố cho nhân viên")
+    tool_history: list[dict] = Field(default_factory=list, description="Các tool bot đã gọi: tool, args, ok, error")
+    priority: Literal["low", "normal", "high"] = "high"
+    status: Literal["open", "in_progress", "closed"] = "open"
+    created_at: str = Field(description="Thời điểm tạo, ISO 8601")
