@@ -1,3 +1,0 @@
-{"timestamp": "2026-12-20T01:20:16", "run_id": "run-20261220-012016-0ecad0", "event_type": "turn_start", "payload": {"session_id": "eval-C04-r2-f3a6a5", "user_message": "Vợt đơn NNT1016 của mình tự nhiên bị nứt khung dù dùng bình thường, shop bảo hành giúp mình."}}
-{"timestamp": "2026-12-20T01:20:38", "run_id": "run-20261220-012016-0ecad0", "event_type": "citation_check", "payload": {"ok": true, "has_citations": true, "found_citations": ["doc2#1", "doc2#3", "doc2#2"], "invalid_citations": [], "retrieved_citations": ["doc2#1", "doc2#2", "doc2#3"], "retried": false}}
-{"timestamp": "2026-12-20T01:20:38", "run_id": "run-20261220-012016-0ecad0", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 3}}

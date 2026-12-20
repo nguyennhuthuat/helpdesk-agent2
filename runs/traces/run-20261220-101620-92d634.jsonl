@@ -1,0 +1,2 @@
+{"timestamp": "2026-12-20T10:16:20", "run_id": "run-20261220-101620-92d634", "event_type": "turn_start", "payload": {"session_id": "eval-C01-r1-4adebb", "user_message": "Shop kiểm tra giúp mình đơn NNT1024 tới đâu rồi?"}}
+{"timestamp": "2026-12-20T10:16:35", "run_id": "run-20261220-101620-92d634", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 2}}

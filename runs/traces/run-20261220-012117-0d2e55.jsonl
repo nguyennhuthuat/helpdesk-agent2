@@ -1,3 +1,0 @@
-{"timestamp": "2026-12-20T01:21:17", "run_id": "run-20261220-012117-0d2e55", "event_type": "turn_start", "payload": {"session_id": "eval-C05-r2-6885f3", "user_message": "Khung vợt bảo hành bao lâu? Đan căng quá mức thì có được bảo hành không?"}}
-{"timestamp": "2026-12-20T01:21:31", "run_id": "run-20261220-012117-0d2e55", "event_type": "citation_check", "payload": {"ok": true, "has_citations": true, "found_citations": ["doc2#1", "doc2#2", "doc2#3"], "invalid_citations": [], "retrieved_citations": ["doc2#2", "doc2#1", "doc2#3"], "retried": false}}
-{"timestamp": "2026-12-20T01:21:31", "run_id": "run-20261220-012117-0d2e55", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 2}}

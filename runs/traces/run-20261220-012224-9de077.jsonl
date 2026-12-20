@@ -1,3 +1,0 @@
-{"timestamp": "2026-12-20T01:22:24", "run_id": "run-20261220-012224-9de077", "event_type": "turn_start", "payload": {"session_id": "eval-C06-r2-0f6cd2", "user_message": "Đơn NNT1027 giày bị chật, shop đổi size 41 giúp mình nhé!"}}
-{"timestamp": "2026-12-20T01:22:52", "run_id": "run-20261220-012224-9de077", "event_type": "citation_check", "payload": {"ok": true, "has_citations": true, "found_citations": ["doc1#2", "doc1#1"], "invalid_citations": [], "retrieved_citations": ["doc1#2", "doc1#1", "doc3#3"], "retried": true}}
-{"timestamp": "2026-12-20T01:22:52", "run_id": "run-20261220-012224-9de077", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 4}}
