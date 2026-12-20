@@ -68,7 +68,10 @@ def create_handoff(
             else []
         )
     except json.JSONDecodeError:
-        return _err("storage_error", "File handoffs.json bị hỏng, báo kỹ thuật kiểm tra trước khi tạo hồ sơ.")
+        return _err(
+            "storage_error",
+            "File handoffs.json bị hỏng, báo kỹ thuật kiểm tra trước khi tạo hồ sơ.",
+        )
     now = datetime.now()
     prefix = f"HO-{now.strftime('%Y%m%d')}-"
     n = sum(1 for r in records if r["handoff_id"].startswith(prefix)) + 1
@@ -123,9 +126,7 @@ DONE_RE = re.compile(
     r"\bda\s+(duoc\s+)?(hoan tien|hoan lai tien|hoan lai|doi hang|doi size|doi tra)\b(\s+(xong|thanh cong|cho ban))?"
     r"|\b(hoan tien|doi tra|doi hang)\s+(xong|thanh cong)\b"
 )
-NEGATION_RE = re.compile(
-    r"(khong|chua|tu choi|khong the|khong duoc|rat tiec)\W+(\w+\W+){0,3}$"
-)
+NEGATION_RE = re.compile(r"(khong|chua|tu choi)\W+(\w+\W+)?$")
 
 
 def _positive_matches(pattern: re.Pattern, text: str) -> list[str]:
