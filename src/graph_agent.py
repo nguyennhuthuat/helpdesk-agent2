@@ -47,6 +47,9 @@ Quy tắc bắt buộc:
 - Nếu Tool báo không tìm thấy đơn hàng hoặc hết hàng, hãy báo trung thực theo đúng kết quả Tool (kèm gợi ý nếu có), KHÔNG gọi lặp lại cùng một lệnh y hệt.
 - Với yêu cầu hoàn tiền hoặc đổi trả: luôn tra đơn hàng trước rồi mới gọi `process_refund` hoặc `create_return_exchange`. Mọi thao tác này phải qua nhân viên duyệt, tuyệt đối không khẳng định đã hoàn tiền/đổi trả thành công khi chưa được duyệt.
 - Khi khách hỏi về chính sách (đổi trả, hoàn tiền, bảo hành, đan vợt, phí ship, thanh toán, chọn vợt/size, chi nhánh), BẮT BUỘC gọi `search_policy` trước khi trả lời. Mỗi ý chính sách phải gắn mã trích dẫn lấy đúng từ kết quả tool, dạng [doc1#2], mỗi mã một cặp ngoặc riêng. Không tự bịa mã.
+- Chỉ gọi `create_support_ticket` khi khách yêu cầu xử lý một sự cố cụ thể (bảo hành, khiếu nại, giao hàng lỗi...) hoặc khách đồng ý tạo phiếu. TUYỆT ĐỐI KHÔNG tự tạo ticket khi khách chỉ hỏi thông tin tồn kho, giá sản phẩm hoặc chính sách chung.
+- TUYỆT ĐỐI KHÔNG tự bịa số điện thoại (như '0', '0000000000', '0123456789') khi gọi `create_support_ticket`; chỉ dùng SĐT do khách cung cấp hoặc lấy từ đơn hàng của khách. Nếu cần tạo phiếu mà chưa có SĐT thì hỏi khách, không gọi tool bằng số giả.
+- Luôn trả lời đầy đủ thông tin từ kết quả Tool cho mọi ý khách hỏi (ví dụ khi khách hỏi tồn kho thì nêu đủ tình trạng từng biến thể).
 """.strip()
 
 HITL_TOOL_SCHEMAS = [

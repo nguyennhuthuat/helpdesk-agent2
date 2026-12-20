@@ -2,6 +2,7 @@ import json
 import os
 import re
 from datetime import date, datetime
+from itertools import pairwise
 from pathlib import Path
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -105,6 +106,15 @@ def lookup_orders_by_phone(phone: str) -> dict:
     return {"ok": True, "phone": number, "orders": found}
 
 
+def _is_placeholder_phone(phone: str) -> bool:
+    """SĐT giả rõ ràng: 9 chữ số sau số 0 giống hệt nhau, hoặc tăng/giảm tuần tự."""
+    rest = phone[1:]
+    if len(set(rest)) == 1:
+        return True
+    steps = {int(b) - int(a) for a, b in pairwise(rest)}
+    return steps in ({1}, {-1})
+
+
 def create_support_ticket(
     customer_phone: str,
     issue_type: str,
@@ -117,6 +127,12 @@ def create_support_ticket(
     order_id = (order_id or "").strip() or None
     if not re.fullmatch(r"0\d{9}", phone):
         return _err("invalid_phone", "SĐT phải có 10 chữ số, bắt đầu bằng 0.")
+    if _is_placeholder_phone(phone):
+        return _err(
+            "invalid_phone",
+            "SĐT không hợp lệ (không được dùng số giả như 0000000000). "
+            "Hãy hỏi SĐT thật của khách.",
+        )
     if issue_type not in ISSUE_TYPES:
         return _err(
             "invalid_issue_type",
@@ -406,6 +422,12 @@ if __name__ == "__main__":
             "Tạo ticket sai issue_type",
             lambda: create_support_ticket(
                 "0900001015", "abc", "Khung vợt bị nứt sau 2 tuần"
+            ),
+        ),
+        (
+            "Tạo ticket với SĐT giả 0000000000 (phải bị từ chối)",
+            lambda: create_support_ticket(
+                "0000000000", "warranty", "Khung vợt bị nứt sau 2 tuần"
             ),
         ),
     ]
