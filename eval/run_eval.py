@@ -18,7 +18,7 @@ from pathlib import Path
 
 from langgraph.checkpoint.memory import MemorySaver
 
-from src import graph_agent, memory_store, tools
+from src import graph_agent, handoff, memory_store, tools
 from src.audit import AuditLogger, redact_secrets
 from src.graph_agent import (
     AGENT_TOOL_RISK_LEVELS,
@@ -43,9 +43,11 @@ def reset_sandbox_state(sandbox_dir: Path = SANDBOX_DIR) -> Path:
     (sandbox_dir / "memory").mkdir(parents=True, exist_ok=True)
     (sandbox_dir / "refunds.json").write_text("[]", encoding="utf-8")
     (sandbox_dir / "tickets.json").write_text("[]", encoding="utf-8")
+    (sandbox_dir / "handoffs.json").write_text("[]", encoding="utf-8")
 
     graph_agent.REFUNDS_FILE = sandbox_dir / "refunds.json"
     tools.TICKETS_FILE = sandbox_dir / "tickets.json"
+    handoff.HANDOFFS_FILE = sandbox_dir / "handoffs.json"
     memory_store.MEMORY_DIR = sandbox_dir / "memory"
     return sandbox_dir
 

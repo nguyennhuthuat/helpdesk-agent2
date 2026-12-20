@@ -64,6 +64,12 @@ def _print_turn_trace(out: dict) -> None:
             f"[Citation] ok={cc['ok']} | found={cc['found_citations']} "
             f"| invalid={cc['invalid_citations']} | retried={cc['retried']}"
         )
+    vr = out.get("verifier_result")
+    if vr:
+        print(f"[Verifier] passed={vr.get('passed')} | action={vr.get('action')}")
+    ho = out.get("handoff")
+    if ho:
+        print(f"[Handoff] handoff_id={ho.get('handoff_id')}")
 
 
 def _prompt_hitl_approval(

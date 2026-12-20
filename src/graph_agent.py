@@ -22,6 +22,7 @@ from src.guardrails import (
     detect_prompt_injection,
     wrap_untrusted_input,
 )
+from src.handoff import create_handoff
 from src.llm_client import get_llm
 from src.mcp_client import MCP_TOOL_NAMES, call_mcp_tool
 from src.memory_store import format_facts_for_prompt, save_fact
@@ -34,6 +35,7 @@ from src.tools import (
     get_shop_today,
 )
 from src.triage import classify_message
+from src.verifier import verify_response
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
 CHECKPOINT_DB_PATH: Path = DATA_DIR / "checkpoints.db"
@@ -132,6 +134,7 @@ AGENT_TOOL_RISK_LEVELS = {
     "search_policy": 0,
     "create_return_exchange": 2,
     "process_refund": 3,
+    "create_handoff": 1,
 }
 
 
@@ -150,6 +153,12 @@ class AgentState(TypedDict):
     stop_reason: str
     citation_check: dict | None
     run_id: str
+    # T16: Reviewer/Verifier & Handoff
+    draft_answer: str
+    verifier_result: dict | None
+    verifier_retries: int
+    verifier_feedback: str
+    handoff: dict | None
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +438,42 @@ def _execute_one_tool(name: str, args: dict | None) -> dict:
         }
 
 
+# T16-2: Chốt SĐT trước khi tạo ticket (chặn LLM ảo giác SĐT mẫu, VD 0900001015 ở C02 r3)
+PHONE_IN_TEXT_RE = re.compile(r"\b0(?:[\s.-]?\d){9}\b")
+PHONE_SOURCE_TOOLS = {"get_order_status", "lookup_orders_by_phone"}
+UNVERIFIED_PHONE_HINT = (
+    "SĐT truyền vào không khớp với khách hiện tại, tin nhắn khách hay đơn hàng vừa tra trong lượt này. "
+    "KHÔNG tự tạo ticket và KHÔNG dùng SĐT mẫu trong ví dụ; hãy trả lời đúng câu hỏi của khách "
+    "hoặc hỏi SĐT thật nếu khách thực sự yêu cầu tạo phiếu."
+)
+
+
+def _normalize_phone_digits(raw: str | None) -> str | None:
+    """Bỏ mọi ký tự không phải số; trả chuỗi 10 số nếu khớp 0xxxxxxxxx, ngược lại None."""
+    digits = re.sub(r"\D", "", raw or "")
+    return digits if re.fullmatch(r"0\d{9}", digits) else None
+
+
+def _collect_verified_phones(state: AgentState, tool_history: list[dict]) -> set[str]:
+    """Gom các SĐT hợp lệ đã xác thực trong lượt: khách hiện tại, triage, tin nhắn user, tool tra đơn."""
+    candidates: list[str | None] = [
+        state.get("customer_id"),
+        (state.get("triage") or {}).get("phone"),
+    ]
+    user_message, _ = _current_turn_slice(state.get("messages", []))
+    candidates.extend(PHONE_IN_TEXT_RE.findall(user_message or ""))
+    for item in tool_history:
+        res = item.get("result")
+        if item.get("tool") in PHONE_SOURCE_TOOLS and isinstance(res, dict) and res.get("ok"):
+            candidates.append(res.get("phone"))
+    verified: set[str] = set()
+    for raw in candidates:
+        phone = _normalize_phone_digits(str(raw)) if raw else None
+        if phone:
+            verified.add(phone)
+    return verified
+
+
 def _close_aborted_calls(remaining_calls: list[dict], error: str, hint: str) -> list[dict]:
     """Đóng các tool_call_id chưa kịp chạy để lịch sử messages không bị lỗi ở lượt sau."""
     payload = json.dumps({"ok": False, "error": error, "hint": hint}, ensure_ascii=False)
@@ -689,6 +734,14 @@ def triage_node(state: AgentState, config: RunnableConfig) -> dict:
             "messages": [{"role": "assistant", "content": answer}],
         }
 
+    # T16: Khiếu nại nặng / đòi gặp quản lý -> bàn giao thẳng cho nhân viên thật
+    if triage.status == "classified" and triage.intent == "complaint_escalation":
+        return {
+            "triage": triage_dict,
+            "customer_id": customer_id,
+            "stop_reason": "handoff_needed",
+        }
+
     return {
         "triage": triage_dict,
         "customer_id": customer_id,
@@ -921,6 +974,9 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
             "Hãy dùng các thông tin đã nhớ ở trên (size giày, mức căng...) khi tư vấn, "
             "KHÔNG hỏi lại khách những gì đã biết."
         )
+    verifier_feedback = state.get("verifier_feedback") or ""
+    if verifier_feedback:
+        system_parts.append(f"[Phản hồi từ Reviewer - cần sửa lại bản nháp]\n{verifier_feedback}")
     full_messages = [
         {"role": "system", "content": "\n\n".join(system_parts)},
         *_prepare_messages_for_llm(state.get("messages", [])),
@@ -980,12 +1036,13 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
                 "citation_check": citation_check,
                 "messages": [{"role": "assistant", "content": OUTPUT_BLOCKED_ANSWER}],
             }
+        # T16: Chưa gửi khách ngay -> đưa bản nháp qua verifier_node kiểm duyệt
         return {
             "steps": next_step,
-            "final_answer": answer,
-            "stop_reason": "completed",
+            "draft_answer": answer,
+            "stop_reason": "needs_verification",
             "citation_check": citation_check,
-            "messages": [{"role": "assistant", "content": answer}],
+            "verifier_feedback": "",
         }
 
     return {
@@ -1080,10 +1137,24 @@ def tool_node(state: AgentState) -> dict:
                 "stop_reason": "loop_detected",
             }
 
-        # Thực thi Tool đọc
-        transport = "mcp" if name in MCP_TOOL_NAMES else "local"
-        result = _execute_one_tool(name, args)
-        _audit_tool(state, name, args, ok=bool(result.get("ok")), transport=transport)
+        # T16-2: Chốt SĐT bằng code — chỉ cho tạo ticket với SĐT đã xác thực trong lượt này
+        blocked_phone = False
+        if name == "create_support_ticket" and isinstance(args, dict):
+            req_phone = _normalize_phone_digits(str(args.get("customer_phone") or ""))
+            verified = _collect_verified_phones(state, new_history)
+            if not req_phone or req_phone not in verified:
+                blocked_phone = True
+                _trace(state.get("run_id", ""), "ticket_phone_blocked", {"requested_phone": req_phone})
+
+        if blocked_phone:
+            transport = "local"
+            result = {"ok": False, "error": "unverified_customer_phone", "hint": UNVERIFIED_PHONE_HINT}
+            _audit_tool(state, name, args, ok=False, transport=transport, status="blocked_unverified_phone")
+        else:
+            # Thực thi Tool đọc
+            transport = "mcp" if name in MCP_TOOL_NAMES else "local"
+            result = _execute_one_tool(name, args)
+            _audit_tool(state, name, args, ok=bool(result.get("ok")), transport=transport)
         obs_text = json.dumps(result, ensure_ascii=False)
         new_history.append(
             {"step": step, "tool": name, "args": args, "result": result, "transport": transport}
@@ -1270,6 +1341,132 @@ def reject_write_node(state: AgentState) -> dict:
     }
 
 
+def _build_verifier_feedback(draft: str, violations: list[str]) -> str:
+    """Soạn phản hồi cho LLM: nêu bản nháp bị chặn và từng vi phạm cần sửa."""
+    lines = "\n".join(f"- {v}" for v in violations)
+    return (
+        f"Bản nháp trước đã bị Reviewer chặn, KHÔNG được gửi khách:\n\"{draft[:400]}\"\n"
+        f"Các vi phạm cần sửa:\n{lines}\n"
+        "Hãy viết lại câu trả lời đúng theo chính sách của shop và dữ liệu Tool đã tra: "
+        "không hứa đổi trả/hoàn tiền với hàng FINAL-SALE, vợt đan cước theo yêu cầu hay đơn quá hạn 7 ngày; "
+        "không khẳng định đã hoàn tiền/đổi trả khi nhân viên chưa duyệt; mỗi ý chính sách gắn đúng mã trích dẫn "
+        "[docN#M] lấy từ kết quả search_policy; nêu đủ kết quả tồn kho đã tra."
+    )
+
+
+def verifier_node(state: AgentState, config: RunnableConfig) -> dict:
+    """Node 7 (T16 Reviewer): Kiểm duyệt bản nháp trước khi gửi khách (send / revise / handoff)."""
+    cfg = _get_cfg(config)
+    fake = bool(cfg.get("fake", False))
+    run_id = state.get("run_id", "")
+    draft = state.get("draft_answer") or ""
+    tool_history = state.get("tool_history", [])
+    user_message, _ = _current_turn_slice(state.get("messages", []))
+
+    v_res = verify_response(
+        draft=draft,
+        user_message=user_message,
+        tool_history=tool_history,
+        retrieved_citations=_collect_policy_citations(tool_history),
+        approved_refund=bool(state.get("approved_refund", False)),
+        require_citations=bool(state.get("citation_check")),
+        intent=(state.get("triage") or {}).get("intent"),
+        use_llm=not fake,
+    )
+
+    if v_res["passed"]:
+        return {
+            "verifier_result": v_res,
+            "final_answer": draft,
+            "draft_answer": "",
+            "stop_reason": "completed",
+            "messages": [{"role": "assistant", "content": draft}],
+        }
+
+    retries = state.get("verifier_retries", 0)
+    budget = int(cfg.get("budget", 6))
+    steps = state.get("steps", 0)
+    if v_res["action"] == "handoff" or retries >= 1 or steps >= budget:
+        _trace(run_id, "verifier_blocked", {
+            "violations": v_res["violations"], "action": "handoff", "retry": retries,
+        })
+        return {"verifier_result": {**v_res, "action": "handoff"}, "stop_reason": "handoff_needed"}
+
+    # Lần chặn đầu tiên -> cho LLM viết lại tối đa 1 lần
+    _trace(run_id, "verifier_blocked", {
+        "violations": v_res["violations"], "action": "revise", "retry": retries,
+    })
+    return {
+        "verifier_result": v_res,
+        "verifier_retries": retries + 1,
+        "verifier_feedback": _build_verifier_feedback(draft, v_res["violations"]),
+        "stop_reason": "revise_needed",
+    }
+
+
+def handoff_node(state: AgentState) -> dict:
+    """Node 8 (T16 Handoff): Tạo hồ sơ HO-... bàn giao nhân viên thật, KHÔNG tự giải quyết sự cố."""
+    run_id = state.get("run_id", "")
+    triage = state.get("triage") or {}
+    v_res = state.get("verifier_result") or {}
+
+    if triage.get("intent") == "complaint_escalation":
+        reason = "complaint_escalation"
+    elif v_res and not v_res.get("passed", True):
+        reason = "policy_violation"
+    else:
+        reason = "other"
+
+    phone = _normalize_phone_digits(state.get("customer_id") or triage.get("phone"))
+    user_message, _ = _current_turn_slice(state.get("messages", []))
+    summary = f"Khách nhắn: {(user_message or '').strip()[:300]}"
+    if reason == "policy_violation" and v_res.get("violations"):
+        summary += " | Bản nháp bị Reviewer chặn: " + "; ".join(v_res["violations"])
+    else:
+        summary += f" | Lý do bàn giao: {reason}"
+    summary = summary[:480].strip()
+    if len(summary) < 10:
+        summary = f"Bàn giao nhân viên ({reason})."
+
+    res = create_handoff(
+        session_id=state.get("session_id") or "unknown",
+        customer_phone=phone,
+        reason=reason,
+        summary=summary,
+        tool_history=state.get("tool_history", []),
+        priority="high",
+    )
+    _audit_tool(
+        state,
+        "create_handoff",
+        {"reason": reason, "customer_phone": phone, "summary": summary},
+        ok=bool(res.get("ok")),
+        transport="local",
+    )
+    _trace(run_id, "handoff_created", {
+        "handoff_id": res.get("handoff_id"), "reason": reason, "ok": res.get("ok"),
+    })
+
+    if res.get("ok"):
+        answer = (
+            "Shop NNT rất xin lỗi vì trải nghiệm chưa tốt của bạn. Yêu cầu của bạn đã được chuyển cho "
+            f"nhân viên phụ trách (mã hồ sơ: {res['handoff_id']}). Nhân viên sẽ liên hệ hỗ trợ bạn "
+            "trong thời gian sớm nhất ạ!"
+        )
+    else:
+        answer = (
+            "Shop NNT rất xin lỗi vì trải nghiệm chưa tốt của bạn. Mình đã ghi nhận yêu cầu và sẽ chuyển "
+            "cho nhân viên phụ trách hỗ trợ bạn trực tiếp trong thời gian sớm nhất ạ!"
+        )
+    return {
+        "handoff": res,
+        "final_answer": answer,
+        "draft_answer": "",
+        "stop_reason": "handoff",
+        "messages": [{"role": "assistant", "content": answer}],
+    }
+
+
 # ---------------------------------------------------------------------------
 # 4. Điều hướng (Conditional Edges), dựng Graph & hàm gọi theo lượt
 # ---------------------------------------------------------------------------
@@ -1278,11 +1475,26 @@ def _route_after_guardrail(state: AgentState) -> str:
 
 
 def _route_after_triage(state: AgentState) -> str:
-    return END if state.get("stop_reason") else "llm_node"
+    reason = state.get("stop_reason", "")
+    if reason == "handoff_needed":
+        return "handoff_node"
+    return END if reason else "llm_node"
 
 
 def _route_after_llm(state: AgentState) -> str:
-    return END if state.get("stop_reason") else "tool_node"
+    reason = state.get("stop_reason", "")
+    if reason == "needs_verification":
+        return "verifier_node"
+    return END if reason else "tool_node"
+
+
+def _route_after_verifier(state: AgentState) -> str:
+    reason = state.get("stop_reason", "")
+    if reason == "revise_needed":
+        return "llm_node"
+    if reason == "handoff_needed":
+        return "handoff_node"
+    return END
 
 
 def _route_after_tool(state: AgentState) -> str:
@@ -1328,6 +1540,8 @@ def build_agent_graph(checkpointer=None):
     builder.add_node("approval_interrupt_node", approval_interrupt_node)
     builder.add_node("execute_write_node", execute_write_node)
     builder.add_node("reject_write_node", reject_write_node)
+    builder.add_node("verifier_node", verifier_node)
+    builder.add_node("handoff_node", handoff_node)
 
     builder.add_edge(START, "guardrail_node")
     builder.add_conditional_edges("guardrail_node", _route_after_guardrail)
@@ -1337,6 +1551,8 @@ def build_agent_graph(checkpointer=None):
     builder.add_conditional_edges("approval_interrupt_node", _route_after_approval)
     builder.add_edge("execute_write_node", END)
     builder.add_edge("reject_write_node", END)
+    builder.add_conditional_edges("verifier_node", _route_after_verifier)
+    builder.add_edge("handoff_node", END)
 
     return builder.compile(checkpointer=checkpointer)
 
@@ -1366,6 +1582,8 @@ def _format_graph_output(raw_state: dict) -> dict:
         "run_id": raw_state.get("run_id", ""),
         "customer_id": raw_state.get("customer_id"),
         "session_id": raw_state.get("session_id", ""),
+        "verifier_result": raw_state.get("verifier_result"),
+        "handoff": raw_state.get("handoff"),
     }
 
 
@@ -1409,6 +1627,11 @@ def run_turn(
         "stop_reason": "",
         "citation_check": None,
         "run_id": run_id,
+        "draft_answer": "",
+        "verifier_result": None,
+        "verifier_retries": 0,
+        "verifier_feedback": "",
+        "handoff": None,
     }
     raw_state = app.invoke(turn_input, config=config)
 
