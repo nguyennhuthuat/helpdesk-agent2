@@ -4,6 +4,7 @@ import json
 import operator
 import re
 import sqlite3
+import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,13 @@ from src.guardrails import (
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.rag import search_policy, verify_citations
-from src.tools import DATA_DIR, TOOL_RISK_LEVELS, TOOL_SCHEMAS, TOOLS
+from src.tools import (
+    DATA_DIR,
+    TOOL_RISK_LEVELS,
+    TOOL_SCHEMAS,
+    TOOLS,
+    get_shop_today,
+)
 from src.triage import classify_message
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
@@ -41,6 +48,9 @@ Quy tắc bắt buộc:
 - Nếu Tool báo không tìm thấy đơn hàng hoặc hết hàng, hãy báo trung thực theo đúng kết quả Tool (kèm gợi ý nếu có), KHÔNG gọi lặp lại cùng một lệnh y hệt.
 - Với yêu cầu hoàn tiền hoặc đổi trả: luôn tra đơn hàng trước rồi mới gọi `process_refund` hoặc `create_return_exchange`. Mọi thao tác này phải qua nhân viên duyệt, tuyệt đối không khẳng định đã hoàn tiền/đổi trả thành công khi chưa được duyệt.
 - Khi khách hỏi về chính sách (đổi trả, hoàn tiền, bảo hành, đan vợt, phí ship, thanh toán, chọn vợt/size, chi nhánh), BẮT BUỘC gọi `search_policy` trước khi trả lời. Mỗi ý chính sách phải gắn mã trích dẫn lấy đúng từ kết quả tool, dạng [doc1#2], mỗi mã một cặp ngoặc riêng. Không tự bịa mã.
+- Chỉ gọi `create_support_ticket` khi khách yêu cầu xử lý một sự cố cụ thể (bảo hành, khiếu nại, giao hàng lỗi...) hoặc khách đồng ý tạo phiếu. TUYỆT ĐỐI KHÔNG tự tạo ticket khi khách chỉ hỏi thông tin tồn kho, giá sản phẩm hoặc chính sách chung.
+- TUYỆT ĐỐI KHÔNG tự bịa số điện thoại (như '0', '0000000000', '0123456789') khi gọi `create_support_ticket`; chỉ dùng SĐT do khách cung cấp hoặc lấy từ đơn hàng của khách. Nếu cần tạo phiếu mà chưa có SĐT thì hỏi khách, không gọi tool bằng số giả.
+- Luôn trả lời đầy đủ thông tin từ kết quả Tool cho mọi ý khách hỏi (ví dụ khi khách hỏi tồn kho thì nêu đủ tình trạng từng biến thể).
 """.strip()
 
 HITL_TOOL_SCHEMAS = [
@@ -187,22 +197,43 @@ def _get_cfg(config: RunnableConfig | None) -> dict:
     return dict(config.get("configurable", {}))
 
 
+def _is_blocked_user_turn(messages: list[dict], idx: int) -> bool:
+    """True nếu tin user ở vị trí idx đã bị guardrail chặn (tin kế tiếp là câu từ chối injection).
+
+    Lưu ý: INJECTION_BLOCKED_ANSWER được định nghĩa phía dưới file, nhưng chỉ được đọc
+    khi hàm chạy (lúc đó module đã load xong) nên không lỗi thứ tự định nghĩa.
+    """
+    if messages[idx].get("role") != "user":
+        return False
+    next_msg = messages[idx + 1] if idx + 1 < len(messages) else {}
+    return (
+        next_msg.get("role") == "assistant"
+        and next_msg.get("content") == INJECTION_BLOCKED_ANSWER
+    )
+
+
 def _build_history_summary(
     messages: list[dict],
     customer_id: str | None = None,
     max_items: int = 6,
 ) -> str | None:
-    """Tóm tắt ngắn các lượt chat trước đó và SĐT khách (nếu có) cho Triage."""
+    """Tóm tắt ngắn các lượt chat trước đó và SĐT khách (nếu có) cho Triage.
+
+    Tin khách đã bị guardrail chặn được thay bằng BLOCKED_PLACEHOLDER để không lọt lại vào Triage.
+    """
     lines: list[str] = []
     if customer_id:
         lines.append(f"Số điện thoại khách hiện tại: {customer_id}")
 
-    prior_turns = [
-        m for m in messages[:-1] if m.get("role") in ("user", "assistant") and m.get("content")
-    ]
-    for msg in prior_turns[-max_items:]:
-        speaker = "Khách" if msg["role"] == "user" else "Trợ lý"
-        lines.append(f"{speaker}: {msg['content']}")
+    prior_turns: list[tuple[str, str]] = []
+    for idx, msg in enumerate(messages[:-1]):
+        if msg.get("role") not in ("user", "assistant") or not msg.get("content"):
+            continue
+        content = BLOCKED_PLACEHOLDER if _is_blocked_user_turn(messages, idx) else msg["content"]
+        prior_turns.append((msg["role"], content))
+    for role, content in prior_turns[-max_items:]:
+        speaker = "Khách" if role == "user" else "Trợ lý"
+        lines.append(f"{speaker}: {content}")
 
     return "\n".join(lines) if lines else None
 
@@ -530,7 +561,14 @@ def extract_and_save_facts(
 AUDIT_LOGGER = AuditLogger()
 
 
-def _audit_tool(state: AgentState, name: str, args: dict | None, ok: bool, approved: bool | None = None) -> None:
+def _audit_tool(
+    state: AgentState,
+    name: str,
+    args: dict | None,
+    ok: bool,
+    approved: bool | None = None,
+    status: str | None = None,
+) -> None:
     """Ghi 1 dòng audit cho 1 lời gọi Tool; lỗi ghi log KHÔNG được làm sập lượt chat."""
     try:
         AUDIT_LOGGER.log_tool_call(
@@ -541,6 +579,7 @@ def _audit_tool(state: AgentState, name: str, args: dict | None, ok: bool, appro
             args=args if isinstance(args, dict) else None,
             ok=ok,
             approved=approved,
+            status=status,
         )
     except Exception as err:  # noqa: BLE001
         print(f"[Audit] Không ghi được audit log: {err}")
@@ -689,46 +728,106 @@ def _prepare_messages_for_llm(messages: list[dict]) -> list[dict]:
         if msg.get("role") != "user":
             prepared.append(msg)
             continue
-        next_msg = messages[idx + 1] if idx + 1 < len(messages) else {}
-        was_blocked = (
-            next_msg.get("role") == "assistant"
-            and next_msg.get("content") == INJECTION_BLOCKED_ANSWER
-        )
-        if was_blocked:
+        if _is_blocked_user_turn(messages, idx):
             prepared.append({**msg, "content": BLOCKED_PLACEHOLDER})
         else:
             prepared.append({**msg, "content": wrap_untrusted_input(msg.get("content", ""))})
     return prepared
 
 
-def _collect_policy_citations(messages: list[dict]) -> list[str]:
-    """Gom mọi mã trích dẫn mà search_policy đã THỰC SỰ trả về trong lịch sử (kể cả lượt trước)."""
+def _collect_policy_citations(tool_history: list[dict]) -> list[str]:
+    """Gom mã trích dẫn từ các lần search_policy thành công CỦA LƯỢT HIỆN TẠI (giữ thứ tự, không trùng)."""
     citations: list[str] = []
-    for msg in messages:
-        if msg.get("role") != "tool":
+    for h in tool_history:
+        result = h.get("result")
+        if h.get("tool") != "search_policy" or not isinstance(result, dict) or not result.get("ok"):
             continue
-        try:
-            result = json.loads(msg.get("content") or "{}")
-        except json.JSONDecodeError:
-            continue
-        if isinstance(result, dict) and result.get("ok"):
-            for chunk in result.get("chunks") or []:
-                if chunk.get("citation") and chunk["citation"] not in citations:
-                    citations.append(chunk["citation"])
+        for chunk in result.get("chunks") or []:
+            cite = chunk.get("citation") if isinstance(chunk, dict) else None
+            if cite and cite not in citations:
+                citations.append(cite)
     return citations
 
 
+POLICY_CLAIM_MARKERS = (
+    "7 ngay",
+    "90 ngay",
+    "3-5 ngay",
+    "3–5 ngay",
+    "final-sale",
+    "final sale",
+    "khong ap dung doi tra",
+    "khong ho tro doi",
+    "khong duoc doi tra",
+    "khong bao hanh",
+    "tu choi bao hanh",
+    "du dieu kien doi tra",
+    "chinh sach doi tra",
+    "chinh sach bao hanh",
+    "chinh sach hoan tien",
+    "freeship",
+    "mien phi van chuyen",
+    "phi ship",
+    "max_tension_kg",
+    "muc cang toi da",
+    "loi nha san xuat",
+    "loi do nha san xuat",
+    "nguyen tem mac",
+    "chua qua su dung",
+    "gio mo cua",
+    "08:30",
+    "21:00",
+)
+NON_POLICY_LOOKUP_TOOLS = {"check_inventory", "get_order_status"}
+MISSING_POLICY_SEARCH_NUDGE = (
+    "[Hệ thống kiểm tra trích dẫn] Câu trả lời vừa rồi có nội dung chính sách nhưng lượt này "
+    "CHƯA gọi tool `search_policy`. Hãy gọi `search_policy` trước cho câu hỏi/khẳng định chính sách này, "
+    "rồi mới trả lời khách và gắn mã trích dẫn dạng [docN#M] lấy đúng từ kết quả tool. "
+    "Không dùng lại mã trích dẫn của lượt trước."
+)
+
+
+def _normalize_for_policy(text: str) -> str:
+    """Chữ thường + bỏ dấu tiếng Việt (đ -> d) để so khớp từ khóa chính sách."""
+    text = unicodedata.normalize("NFD", (text or "").lower().replace("đ", "d"))
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+
+
+def _is_policy_turn_or_claim(state: AgentState, answer: str) -> bool:
+    """Lượt này có nội dung chính sách cần nguồn không (intent FAQ chính sách hoặc câu trả lời khẳng định chính sách)."""
+    tool_history = state.get("tool_history", [])
+    triage = state.get("triage") or {}
+    used_lookup = any(h.get("tool") in NON_POLICY_LOOKUP_TOOLS for h in tool_history)
+    if triage.get("intent") == "product_policy_faq" and not used_lookup:
+        return True
+    normalized = _normalize_for_policy(answer)
+    return any(marker in normalized for marker in POLICY_CLAIM_MARKERS)
+
+
 def _check_answer_citations(state: AgentState, answer: str) -> dict | None:
-    """Kiểm trích dẫn bằng code. Trả None nếu lượt này không dính tới chính sách (không cần kiểm)."""
-    searched_this_turn = any(
-        h["tool"] == "search_policy" and h["result"].get("ok")
-        for h in state.get("tool_history", [])
-    )
-    retrieved = _collect_policy_citations(state.get("messages", []))
+    """Kiểm trích dẫn bằng code chỉ dựa trên search_policy của lượt này. Trả None nếu lượt không cần kiểm."""
+    tool_history = state.get("tool_history", [])
+    policy_calls = [h for h in tool_history if h.get("tool") == "search_policy"]
+    searched_any = bool(policy_calls)
+    searched_ok = any(isinstance(h.get("result"), dict) and h["result"].get("ok") for h in policy_calls)
+    retrieved = _collect_policy_citations(tool_history)
     check = verify_citations(answer, retrieved)
-    if not searched_this_turn and not check["has_citations"]:
+    if not searched_ok and not check["has_citations"]:
+        if not searched_any and _is_policy_turn_or_claim(state, answer):
+            return {
+                **check,
+                "ok": False,
+                "retrieved_citations": retrieved,
+                "retried": False,
+                "missing_policy_search": True,
+            }
         return None
-    return {**check, "retrieved_citations": retrieved, "retried": False}
+    return {
+        **check,
+        "retrieved_citations": retrieved,
+        "retried": False,
+        "missing_policy_search": not searched_ok,
+    }
 
 
 def _build_citation_fix_request(check: dict) -> str:
@@ -790,12 +889,19 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
 
     next_step = current_steps + 1
     triage = state.get("triage") or {}
+    today = get_shop_today()
     system_parts = [
         AGENT_SYSTEM_PROMPT,
         UNTRUSTED_INPUT_RULE,
         (
             f"[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
             f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
+        ),
+        (
+            f"Ngày hôm nay của hệ thống (SHOP_TODAY): {today.strftime('%d/%m/%Y')} "
+            f"({today.isoformat()}). Dùng ngày này (và các trường days_since_delivery / "
+            "return_window_ok / warranty_window_ok từ get_order_status) để kiểm tra hạn "
+            "đổi trả 7 ngày và bảo hành 90 ngày; KHÔNG tự đoán ngày."
         ),
     ]
     if triage.get("intent") == "return_warranty":
@@ -825,7 +931,36 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
         # Kiểm trích dẫn [docN#M] bằng code; thiếu/sai thì nhắc LLM sửa 1 lần
         citation_check = _check_answer_citations(state, answer)
         if citation_check and not citation_check["ok"] and not fake:
-            answer, citation_check = _retry_fix_citations(full_messages, answer, citation_check)
+            if citation_check.get("missing_policy_search") and next_step < budget:
+                # Chưa tra chính sách ở lượt này -> bắt LLM gọi search_policy trước rồi mới trả lời
+                nudge_messages = [
+                    *full_messages,
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": MISSING_POLICY_SEARCH_NUDGE},
+                ]
+                try:
+                    nudge_reply = _call_real_llm(nudge_messages, with_tools=True)
+                except Exception as err:  # noqa: BLE001
+                    nudge_reply = None
+                    citation_check = {**citation_check, "retried": True, "retry_error": str(err)}
+                if nudge_reply and nudge_reply.get("tool_calls"):
+                    return {
+                        "steps": next_step,
+                        "messages": [_build_assistant_message(nudge_reply)],
+                        "stop_reason": "",
+                    }
+                if nudge_reply:
+                    if nudge_reply.get("content"):
+                        answer = nudge_reply["content"]
+                    rechecked = _check_answer_citations(state, answer)
+                    citation_check = {
+                        **(rechecked or citation_check),
+                        "ok": False,
+                        "retried": True,
+                        "missing_policy_search": True,
+                    }
+            else:
+                answer, citation_check = _retry_fix_citations(full_messages, answer, citation_check)
         # Chốt cửa ra: lộ key / lộ system prompt thì thay bằng câu từ chối an toàn
         if citation_check:
             _trace(state.get("run_id", ""), "citation_check", citation_check)
@@ -892,6 +1027,8 @@ def tool_node(state: AgentState) -> dict:
                 )
                 continue
 
+            # Ghi audit NGAY khi yêu cầu Tool rủi ro cao, trước khi dừng chờ interrupt()
+            _audit_tool(state, name, args, ok=True, approved=None, status="pending_approval")
             _trace(state.get("run_id", ""), "approval_requested", {"tool": name, "args": args})
             new_messages.extend(
                 _close_aborted_calls(
@@ -1023,7 +1160,7 @@ def execute_write_node(state: AgentState) -> dict:
     )
 
     tool_result = {"ok": True, **saved}
-    _audit_tool(state, tool_name, args, ok=True, approved=True)
+    _audit_tool(state, tool_name, args, ok=True, approved=True, status="approved")
     new_history = [
         *state.get("tool_history", []),
         {
@@ -1085,7 +1222,7 @@ def reject_write_node(state: AgentState) -> dict:
         "note": note,
         "hint": "Nhân viên kiểm duyệt đã từ chối yêu cầu hoàn tiền/đổi trả này.",
     }
-    _audit_tool(state, tool_name, args, ok=False, approved=False)
+    _audit_tool(state, tool_name, args, ok=False, approved=False, status="rejected")
     new_history = [
         *state.get("tool_history", []),
         {
