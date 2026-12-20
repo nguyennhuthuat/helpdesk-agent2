@@ -1,2 +1,0 @@
-{"timestamp": "2026-12-20T10:17:13", "run_id": "run-20261220-101713-92201e", "event_type": "turn_start", "payload": {"session_id": "eval-C02-r2-afb660", "user_message": "Vợt StrikePro 77 bản 4U với 3U còn hàng không shop?"}}
-{"timestamp": "2026-12-20T10:17:25", "run_id": "run-20261220-101713-92201e", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 2}}
