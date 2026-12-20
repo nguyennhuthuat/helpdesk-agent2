@@ -23,6 +23,7 @@ from src.guardrails import (
     wrap_untrusted_input,
 )
 from src.llm_client import get_llm
+from src.mcp_client import MCP_TOOL_NAMES, call_mcp_tool
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.rag import search_policy, verify_citations
 from src.tools import (
@@ -413,6 +414,9 @@ def _execute_one_tool(name: str, args: dict | None) -> dict:
             "error": "invalid_arguments",
             "hint": f"Tham số gọi {name} phải là một JSON object (dict).",
         }
+    if name in MCP_TOOL_NAMES:
+        # Tool đơn hàng/kho/ticket đi qua MCP Server (stdio); client đã tự bọc lỗi thành dict.
+        return call_mcp_tool(name, args)
     try:
         return AGENT_TOOLS[name](**args)
     except TypeError as err:
@@ -568,6 +572,7 @@ def _audit_tool(
     ok: bool,
     approved: bool | None = None,
     status: str | None = None,
+    transport: str = "local",
 ) -> None:
     """Ghi 1 dòng audit cho 1 lời gọi Tool; lỗi ghi log KHÔNG được làm sập lượt chat."""
     try:
@@ -578,6 +583,7 @@ def _audit_tool(
             risk_level=AGENT_TOOL_RISK_LEVELS.get(name, 0),
             args=args if isinstance(args, dict) else None,
             ok=ok,
+            transport=transport,
             approved=approved,
             status=status,
         )
@@ -1075,10 +1081,13 @@ def tool_node(state: AgentState) -> dict:
             }
 
         # Thực thi Tool đọc
+        transport = "mcp" if name in MCP_TOOL_NAMES else "local"
         result = _execute_one_tool(name, args)
-        _audit_tool(state, name, args, ok=bool(result.get("ok")))
+        _audit_tool(state, name, args, ok=bool(result.get("ok")), transport=transport)
         obs_text = json.dumps(result, ensure_ascii=False)
-        new_history.append({"step": step, "tool": name, "args": args, "result": result})
+        new_history.append(
+            {"step": step, "tool": name, "args": args, "result": result, "transport": transport}
+        )
         new_messages.append({"role": "tool", "tool_call_id": call_id, "content": obs_text})
 
         # Tín hiệu lặp 2: 3 kết quả trả về liên tiếp giống hệt nhau

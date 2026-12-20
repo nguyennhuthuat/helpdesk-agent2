@@ -54,7 +54,9 @@ def _print_turn_trace(out: dict) -> None:
     for tc in out.get("tool_calls", []):
         args_str = json.dumps(tc.get("args"), ensure_ascii=False)
         res_str = json.dumps(tc.get("result"), ensure_ascii=False)
-        print(f"[Step {tc.get('step')}] Tool: {tc.get('tool')}({args_str})")
+        transport = tc.get("transport")
+        label = f"Tool ({transport})" if transport else "Tool"
+        print(f"[Step {tc.get('step')}] {label}: {tc.get('tool')}({args_str})")
         print(f"         Result: {res_str}")
     cc = out.get("citation_check")
     if cc:
