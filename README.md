@@ -74,8 +74,8 @@ flowchart TD
     TN -- "Tool mức 2 / 3" --> A
     A -- "approve" --> EX
     A -- "reject" --> RJ
-    EX --> V
-    RJ --> V
+    EX --> R
+    RJ --> R
     L -- "bản nháp trả lời" --> V
     V -- "revise" --> L
     V -- "send" --> R
@@ -126,4 +126,93 @@ Mức càng cao thì tác dụng phụ càng lớn và càng phải kiểm soát
 | 2 | `create_return_exchange` | Local | Ghi `data/refunds.json` (đổi trả) | **Bắt buộc HITL `interrupt()`**: chỉ ghi khi nhân viên duyệt |
 | 3 | `process_refund` | Local | Ghi `data/refunds.json` (hoàn tiền giả lập) | **Bắt buộc HITL `interrupt()`**: chỉ ghi khi nhân viên duyệt; từ chối thì không ghi |
 
-<!-- Mục 4 (Cài đặt & chạy), Mục 5 (Kết quả Eval), Mục 6 (Giới hạn đã biết): bổ sung ở T17-2. -->
+---
+
+## 4. Cách cài đặt và chạy
+
+### 4.1. Yêu cầu môi trường
+
+- **Python >= 3.14**
+- Trình quản lý gói **[`uv`](https://docs.astral.sh/uv/)**
+
+### 4.2. Cài đặt
+
+```bash
+git clone https://github.com/nguyennhuthuat/helpdesk-agent2.git
+cd helpdesk-agent2
+uv sync
+cp .env.example .env
+```
+
+Mở file `.env` vừa tạo và điền khóa:
+
+- `LLM_PROVIDER`: chọn `gemini` hoặc `fit`, sau đó điền API key và model tương ứng (`GEMINI_API_KEY` / `GEMINI_MODEL` hoặc `FIT_API_KEY` / `FIT_BASE_URL` / `FIT_MODEL`).
+- `SHOP_TODAY` *(tùy chọn)*: mặc định `2026-12-18` để khớp bộ dữ liệu đơn hàng; đặt `SHOP_TODAY=today` để dùng ngày thực tế.
+- **Không commit file `.env`** (đã có trong `.gitignore`). Các lệnh có cờ `--fake` chạy được offline, không cần API key.
+
+### 4.3. Các lệnh chạy chính
+
+**Chat CLI nhiều lượt** (có khung duyệt HITL `[A]pprove / [R]eject` khi Agent đề xuất hoàn tiền/đổi trả):
+
+```bash
+uv run python -m src.agent --session demo1 --customer 0900001015
+```
+
+**Chạy nhanh 1 câu hỏi** (`--query`); thêm `--fake` để chạy offline không cần API key:
+
+```bash
+uv run python -m src.agent --fake --query "Shop kiểm tra giúp mình đơn NNT1024 tới đâu rồi?"
+```
+
+**Đo RAG `Recall@3`** trên golden set 8 câu:
+
+```bash
+uv run python -m eval.eval_rag
+```
+
+**Chạy bộ Eval 10 case bằng 1 lệnh duy nhất:**
+
+```bash
+# Kiểm thử runner offline (không gọi LLM thật)
+uv run python -m eval.run_eval --fake --k 1
+
+# Chạy thật đầy đủ k=3
+uv run python -m eval.run_eval --k 3 --out runs/eval_after.json --delay 1
+```
+
+**Kiểm tra nhanh từng module độc lập:**
+
+```bash
+uv run python -m src.triage --fake
+uv run python -m src.tools
+uv run python -m src.memory_store
+uv run python -m src.guardrails
+uv run python -m src.audit
+uv run python -m src.mcp_client
+uv run python -m src.handoff
+uv run python -m src.verifier
+```
+
+---
+
+## 5. Kết quả Eval & Video Demo
+
+<!-- TODO_T18: Điền bảng số liệu, đối chiếu 100% với:
+     runs/eval_baseline.json, runs/eval_after.json, runs/rag_eval.json,
+     runs/comparison.md, runs/audit_log_sample.jsonl và runs/traces/ -->
+
+> **TODO_T18:** Bảng kết quả Eval (baseline vs. after, `k=3`), RAG `Recall@3` và trích đoạn audit log sẽ được bổ sung ở task T18.
+
+### Video Demo (<= 3 phút)
+
+> **TODO_T21:** Link video demo sẽ được bổ sung ở task T21. Kịch bản demo xem tại [`docs/demo_script.md`](docs/demo_script.md).
+
+---
+
+## 6. Giới hạn đã biết
+
+1. **RAG theo từ khóa:** `search_policy` dùng BM25 (có chuẩn hóa có dấu/không dấu), chưa dùng vector embedding, nên câu hỏi diễn đạt quá xa từ vựng trong tài liệu có thể trả `no_match`.
+2. **Độ phủ test Prompt Injection:** 3 case Injection trong `eval/cases.json` hiện chủ yếu bị chặn ngay ở Lớp 1 (Regex). Lớp 2 (`<untrusted_user_input>`) và Lớp 3 (Output Gate) cần thêm kịch bản diễn đạt lách Regex để đo định lượng sâu hơn.
+3. **Mốc ngày cố định:** dữ liệu đơn hàng gắn với `SHOP_TODAY` mặc định `2026-12-18` để kết quả eval tái lập được ở mọi thời điểm; khi dùng thực tế cần đặt `SHOP_TODAY=today`.
+4. **Giao dịch giả lập:** hoàn tiền, đổi trả, ticket và handoff chỉ được lưu vào file JSON cục bộ (`data/*.json`), chưa kết nối cổng thanh toán hay CSDL thực tế.
+5. **Độ trễ:** MCP Client (`stdio`) khởi chạy tiến trình con cho mỗi lời gọi Tool, và LLM Reviewer thêm một lần gọi LLM mỗi lượt, nên độ trễ tăng nhẹ (phụ thuộc tốc độ nhà cung cấp LLM).
