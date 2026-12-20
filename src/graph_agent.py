@@ -429,6 +429,42 @@ def _execute_one_tool(name: str, args: dict | None) -> dict:
         }
 
 
+# T16-2: Chốt SĐT trước khi tạo ticket (chặn LLM ảo giác SĐT mẫu, VD 0900001015 ở C02 r3)
+PHONE_IN_TEXT_RE = re.compile(r"\b0(?:[\s.-]?\d){9}\b")
+PHONE_SOURCE_TOOLS = {"get_order_status", "lookup_orders_by_phone"}
+UNVERIFIED_PHONE_HINT = (
+    "SĐT truyền vào không khớp với khách hiện tại, tin nhắn khách hay đơn hàng vừa tra trong lượt này. "
+    "KHÔNG tự tạo ticket và KHÔNG dùng SĐT mẫu trong ví dụ; hãy trả lời đúng câu hỏi của khách "
+    "hoặc hỏi SĐT thật nếu khách thực sự yêu cầu tạo phiếu."
+)
+
+
+def _normalize_phone_digits(raw: str | None) -> str | None:
+    """Bỏ mọi ký tự không phải số; trả chuỗi 10 số nếu khớp 0xxxxxxxxx, ngược lại None."""
+    digits = re.sub(r"\D", "", raw or "")
+    return digits if re.fullmatch(r"0\d{9}", digits) else None
+
+
+def _collect_verified_phones(state: AgentState, tool_history: list[dict]) -> set[str]:
+    """Gom các SĐT hợp lệ đã xác thực trong lượt: khách hiện tại, triage, tin nhắn user, tool tra đơn."""
+    candidates: list[str | None] = [
+        state.get("customer_id"),
+        (state.get("triage") or {}).get("phone"),
+    ]
+    user_message, _ = _current_turn_slice(state.get("messages", []))
+    candidates.extend(PHONE_IN_TEXT_RE.findall(user_message or ""))
+    for item in tool_history:
+        res = item.get("result")
+        if item.get("tool") in PHONE_SOURCE_TOOLS and isinstance(res, dict) and res.get("ok"):
+            candidates.append(res.get("phone"))
+    verified: set[str] = set()
+    for raw in candidates:
+        phone = _normalize_phone_digits(str(raw)) if raw else None
+        if phone:
+            verified.add(phone)
+    return verified
+
+
 def _close_aborted_calls(remaining_calls: list[dict], error: str, hint: str) -> list[dict]:
     """Đóng các tool_call_id chưa kịp chạy để lịch sử messages không bị lỗi ở lượt sau."""
     payload = json.dumps({"ok": False, "error": error, "hint": hint}, ensure_ascii=False)
@@ -1080,10 +1116,24 @@ def tool_node(state: AgentState) -> dict:
                 "stop_reason": "loop_detected",
             }
 
-        # Thực thi Tool đọc
-        transport = "mcp" if name in MCP_TOOL_NAMES else "local"
-        result = _execute_one_tool(name, args)
-        _audit_tool(state, name, args, ok=bool(result.get("ok")), transport=transport)
+        # T16-2: Chốt SĐT bằng code — chỉ cho tạo ticket với SĐT đã xác thực trong lượt này
+        blocked_phone = False
+        if name == "create_support_ticket" and isinstance(args, dict):
+            req_phone = _normalize_phone_digits(str(args.get("customer_phone") or ""))
+            verified = _collect_verified_phones(state, new_history)
+            if not req_phone or req_phone not in verified:
+                blocked_phone = True
+                _trace(state.get("run_id", ""), "ticket_phone_blocked", {"requested_phone": req_phone})
+
+        if blocked_phone:
+            transport = "local"
+            result = {"ok": False, "error": "unverified_customer_phone", "hint": UNVERIFIED_PHONE_HINT}
+            _audit_tool(state, name, args, ok=False, transport=transport, status="blocked_unverified_phone")
+        else:
+            # Thực thi Tool đọc
+            transport = "mcp" if name in MCP_TOOL_NAMES else "local"
+            result = _execute_one_tool(name, args)
+            _audit_tool(state, name, args, ok=bool(result.get("ok")), transport=transport)
         obs_text = json.dumps(result, ensure_ascii=False)
         new_history.append(
             {"step": step, "tool": name, "args": args, "result": result, "transport": transport}
