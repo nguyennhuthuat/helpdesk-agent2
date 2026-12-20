@@ -1,9 +1,14 @@
 import json
+import os
 import re
+from datetime import date, datetime
 from pathlib import Path
-from datetime import datetime
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# Ngày "hôm nay" chuẩn của bộ dữ liệu giả lập (khớp skills/return_refund/SKILL.md)
+DEFAULT_SHOP_TODAY = "2026-12-18"
+RETURN_WINDOW_DAYS = 7
+WARRANTY_WINDOW_DAYS = 90
 TICKETS_FILE = DATA_DIR / "tickets.json"
 ISSUE_TYPES = [
     "warranty",
@@ -25,6 +30,22 @@ def _load_json(filename: str):
         return json.load(f)
 
 
+def _parse_iso_date(value) -> date | None:
+    """Parse chuỗi YYYY-MM-DD; trả None nếu trống hoặc sai định dạng."""
+    try:
+        return date.fromisoformat(str(value).strip()[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def get_shop_today() -> date:
+    """Ngày 'hôm nay' của shop: env SHOP_TODAY ('today' | YYYY-MM-DD), mặc định 2026-12-18."""
+    raw = (os.getenv("SHOP_TODAY") or "").strip()
+    if raw.lower() == "today":
+        return date.today()
+    return _parse_iso_date(raw) or date.fromisoformat(DEFAULT_SHOP_TODAY)
+
+
 def get_order_status(order_id: str) -> dict:
     """Tool đọc 1: Tra trạng thái 1 đơn hàng của shop NNT theo mã đơn (VD: NNT1024)."""
     code = (order_id or "").strip().upper()
@@ -43,7 +64,20 @@ def get_order_status(order_id: str) -> dict:
             "hint": f"Không tìm thấy đơn {code}. Hãy nhờ khách kiểm tra lại mã đơn.",
         }
 
-    return {"ok": True, "order_id": code, **orders[code]}
+    result = {"ok": True, "order_id": code, **orders[code]}
+    delivered = _parse_iso_date(orders[code].get("delivered_at"))
+    if delivered:
+        today = get_shop_today()
+        days = (today - delivered).days
+        result.update(
+            {
+                "shop_today": today.isoformat(),
+                "days_since_delivery": days,
+                "return_window_ok": 0 <= days <= RETURN_WINDOW_DAYS,
+                "warranty_window_ok": 0 <= days <= WARRANTY_WINDOW_DAYS,
+            }
+        )
+    return result
 
 
 def lookup_orders_by_phone(phone: str) -> dict:
@@ -354,6 +388,8 @@ if __name__ == "__main__":
     TICKETS_FILE.unlink(missing_ok=True)
     tests = [
         ("Tra đơn có thật", lambda: get_order_status("NNT1024")),
+        ("Đơn NNT1023 đã giao (trong hạn 7 ngày)", lambda: get_order_status("NNT1023")),
+        ("Đơn NNT1011 đã giao (quá 90 ngày)", lambda: get_order_status("NNT1011")),
         ("Tra đơn sai định dạng", lambda: get_order_status("1024")),
         ("Tra đơn không tồn tại", lambda: get_order_status("NNT9999")),
         ("Tra vợt StrikePro 77 bản 4U", lambda: check_inventory("StrikePro 77", "4U")),

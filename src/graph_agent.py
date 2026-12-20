@@ -24,7 +24,13 @@ from src.guardrails import (
 from src.llm_client import get_llm
 from src.memory_store import format_facts_for_prompt, save_fact
 from src.rag import search_policy, verify_citations
-from src.tools import DATA_DIR, TOOL_RISK_LEVELS, TOOL_SCHEMAS, TOOLS
+from src.tools import (
+    DATA_DIR,
+    TOOL_RISK_LEVELS,
+    TOOL_SCHEMAS,
+    TOOLS,
+    get_shop_today,
+)
 from src.triage import classify_message
 
 REFUNDS_FILE: Path = DATA_DIR / "refunds.json"
@@ -790,12 +796,19 @@ def llm_node(state: AgentState, config: RunnableConfig) -> dict:
 
     next_step = current_steps + 1
     triage = state.get("triage") or {}
+    today = get_shop_today()
     system_parts = [
         AGENT_SYSTEM_PROMPT,
         UNTRUSTED_INPUT_RULE,
         (
             f"[Thông tin Triage đã chuẩn hóa] intent={triage.get('intent')}, "
             f"order_id={triage.get('order_id')}, phone={triage.get('phone') or state.get('customer_id')}"
+        ),
+        (
+            f"Ngày hôm nay của hệ thống (SHOP_TODAY): {today.strftime('%d/%m/%Y')} "
+            f"({today.isoformat()}). Dùng ngày này (và các trường days_since_delivery / "
+            "return_window_ok / warranty_window_ok từ get_order_status) để kiểm tra hạn "
+            "đổi trả 7 ngày và bảo hành 90 ngày; KHÔNG tự đoán ngày."
         ),
     ]
     if triage.get("intent") == "return_warranty":
