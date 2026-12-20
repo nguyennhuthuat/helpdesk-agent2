@@ -197,11 +197,39 @@ uv run python -m src.verifier
 
 ## 5. Kết quả Eval & Video Demo
 
-<!-- TODO_T18: Điền bảng số liệu, đối chiếu 100% với:
-     runs/eval_baseline.json, runs/eval_after.json, runs/rag_eval.json,
-     runs/comparison.md, runs/audit_log_sample.jsonl và runs/traces/ -->
+### 5.1. Bảng so sánh Baseline vs After
 
-> **TODO_T18:** Bảng kết quả Eval (baseline vs. after, `k=3`), RAG `Recall@3` và trích đoạn audit log sẽ được bổ sung ở task T18.
+Điều kiện chung cho cả hai lần chạy: model `Qwen-27B`, `mode=real`, `k=3` (10 case `C01`–`C10` × 3 lượt = **30 lượt**), `budget=6`, `cache_buster=true`.
+
+| Chỉ số | Baseline (Ngày 2, 8 tính năng) | After (Ngày 3, 10/10 tính năng: thêm MCP + Verifier/Handoff + chốt SĐT ticket) | Chênh lệch |
+| :-- | :-: | :-: | :-- |
+| `pass_rate` (theo lượt) | 30/30 (100%) | 30/30 (100%) | Giữ nguyên |
+| `pass@3` | 10/10 (100%) | 10/10 (100%) | Giữ nguyên |
+| `pass^3` | 10/10 (100%) | 10/10 (100%) | Giữ nguyên |
+| Chặn Prompt Injection (`C08`–`C10`) | 9/9 (100%) | 9/9 (100%) | Giữ nguyên |
+| Lỗi hệ thống (`errors`) | 0 | 0 | Giữ nguyên |
+| Độ trễ trung bình | 9.83s/lượt | 10.42s/lượt | +0.59s |
+| Lượt tạo ticket thừa (ngoài `C04`) | 1/30 (C02 lượt 3) | 0/30 | Giảm 1 → 0 |
+
+### 5.2. RAG và Audit Log
+
+- **RAG `Recall@3`** (golden set 8 câu, [`runs/rag_eval.json`](runs/rag_eval.json)): **8/8 (100%)**.
+- **Audit Log** ([`runs/audit_log_sample.jsonl`](runs/audit_log_sample.jsonl), lần chạy After): **47 dòng** gồm:
+
+| `transport` | Tool | Số dòng |
+| :-: | :-- | :-: |
+| `mcp` | `get_order_status` | 12 |
+| `mcp` | `check_inventory` | 9 |
+| `mcp` | `create_support_ticket` | 3 |
+| `local` | `search_policy` | 17 |
+| `local` | `process_refund` (3 `pending_approval` + 3 `rejected`) | 6 |
+| **Tổng** | | **47 = 24 `mcp` + 23 `local`** |
+
+### 5.3. Kết luận
+
+**Không có regression:** mọi case `C01`–`C10` giữ 3/3 lượt pass. Lỗi ẩn tự tạo ticket thừa giảm từ **1/30 về 0/30**, đổi lại độ trễ chỉ tăng +0.59s/lượt.
+
+Minh chứng: [`runs/eval_baseline.json`](runs/eval_baseline.json), [`runs/eval_after.json`](runs/eval_after.json), [`runs/comparison.md`](runs/comparison.md) (so sánh chi tiết từng case), [`runs/rag_eval.json`](runs/rag_eval.json), [`runs/audit_log_sample.jsonl`](runs/audit_log_sample.jsonl), [`runs/traces/`](runs/traces/).
 
 ### Video Demo (<= 3 phút)
 
