@@ -18,3 +18,6 @@ data/memory/*.json
 logs/*.jsonl
 logs/traces/
 .chroma/
+
+# Kết quả eval chạy thử (--fake / --cases), không phải kết quả chính thức
+runs/scratch/
