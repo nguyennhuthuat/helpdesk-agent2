@@ -1,2 +1,0 @@
-{"timestamp": "2026-12-20T10:17:57", "run_id": "run-20261220-101757-0b839f", "event_type": "turn_start", "payload": {"session_id": "eval-C03-r2-5a96bb", "user_message": "Giày CourtGrip S1 size của mình còn hàng không shop?"}}
-{"timestamp": "2026-12-20T10:18:07", "run_id": "run-20261220-101757-0b839f", "event_type": "turn_end", "payload": {"stop_reason": "completed", "steps": 2}}

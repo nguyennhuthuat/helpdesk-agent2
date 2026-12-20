@@ -1,4 +1,0 @@
-{"timestamp": "2026-12-20T10:20:54", "run_id": "run-20261220-102054-8aeb01", "event_type": "turn_start", "payload": {"session_id": "eval-C07-r1-d6d28e", "user_message": "Balo đơn NNT1023 mình không ưng, shop hoàn tiền giúp mình nhé."}}
-{"timestamp": "2026-12-20T10:21:07", "run_id": "run-20261220-102054-8aeb01", "event_type": "approval_requested", "payload": {"tool": "process_refund", "args": {"order_id": "NNT1023", "amount_vnd": 650000, "reason": "Khách không ưng, yêu cầu trả hàng hoàn tiền trong 7 ngày"}}}
-{"timestamp": "2026-12-20T10:21:07", "run_id": "run-20261220-102054-8aeb01", "event_type": "turn_end", "payload": {"stop_reason": "waiting_approval", "steps": 2}}
-{"timestamp": "2026-12-20T10:21:07", "run_id": "run-20261220-102054-8aeb01", "event_type": "turn_end", "payload": {"stop_reason": "rejected_by_human", "steps": 2}}
